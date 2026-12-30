@@ -3,6 +3,6 @@
     <item
         android:width="66dp"
         android:height="66dp"
-        android:drawable="@drawable/video_editor_icon_1798583821694"
+        android:drawable="@drawable/cinecraft_minimal_icon"
         android:gravity="center" />
 </layer-list>

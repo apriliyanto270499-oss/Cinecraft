@@ -8,8 +8,8 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 
 private val DarkColorScheme = darkColorScheme(
     primary = NeonCyan,
@@ -17,12 +17,16 @@ private val DarkColorScheme = darkColorScheme(
     tertiary = NeonCyan,
     background = CinematicDark,
     surface = CinematicSurface,
+    surfaceVariant = CinematicCard,
+    surfaceContainer = CinematicCard,
     onPrimary = CinematicDark,
     onSecondary = Color.White,
     onBackground = CinematicTextPrimary,
     onSurface = CinematicTextPrimary,
-    surfaceVariant = CinematicCard,
-    error = AccentRed
+    onSurfaceVariant = CinematicTextSecondary,
+    outline = CinematicBorder,
+    error = AccentRed,
+    onError = Color.White
 )
 
 private val LightColorScheme = lightColorScheme(
@@ -31,11 +35,13 @@ private val LightColorScheme = lightColorScheme(
     tertiary = NeonPurple,
     background = Color(0xFFF8F9FA),
     surface = Color(0xFFFFFFFF),
+    surfaceVariant = Color(0xFFECEEF2),
     onPrimary = Color.White,
     onSecondary = Color.Black,
     onBackground = Color(0xFF1A1A1A),
     onSurface = Color(0xFF1A1A1A),
-    surfaceVariant = Color(0xFFECEEF2),
+    onSurfaceVariant = Color(0xFF525666),
+    outline = Color(0xFFD0D4E0),
     error = AccentRed
 )
 

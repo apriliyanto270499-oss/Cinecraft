@@ -11,6 +11,10 @@ data class VideoProjectEntity(
     val aspectRatio: String = "16:9",
     val durationSec: Int = 30,
     val thumbnailUri: String? = null,
+    val videoUri: String? = null,
+    val videoFileName: String? = null,
+    val videoResolution: String? = null,
+    val pipVideoUri: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis(),
     val clipsSummary: String = "3 Clips (10s each)",
@@ -92,5 +96,16 @@ data class VideoProjectEntity(
     val cinematicLetterboxBars: String = "Off", // "Off", "2.39:1 CinemaScope", "1.85:1 VistaVision", "4:3 Classic Academy"
     val proResCodec: String = "Apple ProRes 422 HQ",
     val colorSpaceProfile: String = "DCI-P3 10-Bit HDR",
-    val exportBitrateMbps: Int = 85
+    val exportBitrateMbps: Int = 85,
+    // Real NLE Timeline & Export State
+    val timelineClipsJson: String = "",
+    val trimStartMs: Long = 0L,
+    val trimEndMs: Long = 0L,
+    val masterVolume: Float = 1.0f,
+    val isAudioMuted: Boolean = false,
+    val exportedVideoUri: String? = null,
+    val audioTrackUri: String? = null,
+    val musicVolume: Float = 0.65f,
+    val textOverlaysJson: String = "",
+    val hasSeenQuickGuide: Boolean = false
 )
