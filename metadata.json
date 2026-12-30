@@ -1,0 +1,6 @@
+{
+  "name": "CineCraft Video Editor",
+  "description": "Professional mobile video editor with timeline, clips, text overlays, filters, speed control, export settings, and AI video assistant powered by Gemini",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
