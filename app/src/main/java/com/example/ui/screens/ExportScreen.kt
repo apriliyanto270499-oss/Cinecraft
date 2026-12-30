@@ -10,11 +10,14 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -28,6 +31,7 @@ import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.MovieFilter
 import androidx.compose.material.icons.outlined.MusicNote
+import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayCircle
 import androidx.compose.material.icons.outlined.Send
 import androidx.compose.material.icons.outlined.Share
@@ -39,6 +43,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -46,7 +52,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.compose.ContentFrame
+import androidx.media3.ui.compose.SURFACE_TYPE_TEXTURE_VIEW
 import androidx.window.core.layout.WindowSizeClass
 import com.example.data.VideoProjectEntity
 import com.example.editor.ExportPlatformCategory
@@ -101,6 +112,36 @@ fun ExportScreen(
         !currentProject.videoUri.isNullOrBlank() || clips.any { it.sourceUri.isNotBlank() }
     }
     val totalDurationMs = remember(clips) { TimelineEngine.totalDurationMs(clips) }
+
+    val previewUri = remember(currentProject.videoUri, clips) {
+        clips.firstOrNull { it.sourceUri.isNotBlank() }?.sourceUri ?: currentProject.videoUri
+    }
+    val exoPlayer = remember(context) {
+        ExoPlayer.Builder(context).build().apply {
+            repeatMode = Player.REPEAT_MODE_ALL
+        }
+    }
+    var isPreviewPlaying by remember { mutableStateOf(false) }
+
+    DisposableEffect(exoPlayer) {
+        onDispose {
+            exoPlayer.release()
+        }
+    }
+
+    LaunchedEffect(previewUri) {
+        if (!previewUri.isNullOrBlank()) {
+            try {
+                exoPlayer.setMediaItem(MediaItem.fromUri(Uri.parse(previewUri)))
+                exoPlayer.prepare()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    LaunchedEffect(isPreviewPlaying) {
+        exoPlayer.playWhenReady = isPreviewPlaying
+    }
 
     var selectedResolution by remember { mutableStateOf("1080p Full HD") }
     var selectedFps by remember { mutableStateOf("60fps Pro") }
@@ -414,11 +455,17 @@ fun ExportScreen(
                             .verticalScroll(rememberScrollState()),
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
-                        ExportProjectSummaryCard(
+                        LiveRenderPreviewCard(
                             project = currentProject,
-                            selectedCodec = selectedCodec,
-                            clipCount = clips.size,
-                            durationLabel = formatTimecode(totalDurationMs)
+                            exoPlayer = exoPlayer,
+                            hasVideo = hasExportableVideo,
+                            aspectRatio = targetAspectCrop ?: currentProject.aspectRatio,
+                            totalDurationMs = totalDurationMs,
+                            selectedBitrate = selectedBitrate,
+                            selectedResolution = selectedResolution,
+                            selectedFps = selectedFps,
+                            isPlaying = isPreviewPlaying,
+                            onTogglePlay = { isPreviewPlaying = !isPreviewPlaying }
                         )
 
                         if (!hasExportableVideo && !isExporting && !isExportComplete) {
@@ -455,7 +502,9 @@ fun ExportScreen(
                                 ExportSummaryLine("Frame Rate", selectedFps)
                                 ExportSummaryLine("Profil Warna", selectedColorSpace)
                                 ExportSummaryLine("Timeline", "${clips.size} Klip · ${formatTimecode(totalDurationMs)}")
-                                ExportSummaryLine("Estimasi Ukuran", "~${(totalDurationMs / 1000f * selectedBitrate / 8f).toInt().coerceAtLeast(1)} MB")
+                                ExportSummaryLine("Estimasi Ukuran", String.format("~%.1f MB", (totalDurationMs / 1000f * (selectedBitrate + 0.192f) / 8f)))
+                                val estSec = (totalDurationMs / 1000f * (if (selectedResolution.contains("4K")) 1.4f else if (selectedResolution.contains("1080p")) 0.7f else 0.45f)).toInt().coerceAtLeast(3)
+                                ExportSummaryLine("Estimasi Waktu", "~$estSec detik")
                             }
                         }
 
@@ -561,11 +610,17 @@ fun ExportScreen(
                     verticalArrangement = Arrangement.spacedBy(18.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    ExportProjectSummaryCard(
+                    LiveRenderPreviewCard(
                         project = currentProject,
-                        selectedCodec = selectedCodec,
-                        clipCount = clips.size,
-                        durationLabel = formatTimecode(totalDurationMs)
+                        exoPlayer = exoPlayer,
+                        hasVideo = hasExportableVideo,
+                        aspectRatio = targetAspectCrop ?: currentProject.aspectRatio,
+                        totalDurationMs = totalDurationMs,
+                        selectedBitrate = selectedBitrate,
+                        selectedResolution = selectedResolution,
+                        selectedFps = selectedFps,
+                        isPlaying = isPreviewPlaying,
+                        onTogglePlay = { isPreviewPlaying = !isPreviewPlaying }
                     )
 
                     if (!hasExportableVideo && !isExporting && !isExportComplete) {
@@ -660,6 +715,228 @@ fun ExportScreen(
                                     .weight(1f)
                             )
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LiveRenderPreviewCard(
+    project: VideoProjectEntity,
+    exoPlayer: ExoPlayer,
+    hasVideo: Boolean,
+    aspectRatio: String,
+    totalDurationMs: Long,
+    selectedBitrate: Float,
+    selectedResolution: String,
+    selectedFps: String,
+    isPlaying: Boolean,
+    onTogglePlay: () -> Unit
+) {
+    val estimatedMb = (totalDurationMs / 1000f) * ((selectedBitrate + 0.192f) / 8f)
+    val estimatedRenderSec = (totalDurationMs / 1000f * (if (selectedResolution.contains("4K")) 1.4f else if (selectedResolution.contains("1080p")) 0.7f else 0.45f)).toInt().coerceAtLeast(3)
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, CinematicBorder),
+        colors = CardDefaults.cardColors(containerColor = CinematicCard)
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.SmartDisplay,
+                        contentDescription = null,
+                        tint = NeonCyan,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = project.title,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = CinematicTextPrimary,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Surface(
+                    color = NeonPurple.copy(alpha = 0.2f),
+                    shape = RoundedCornerShape(4.dp),
+                    border = BorderStroke(0.5.dp, NeonPurple)
+                ) {
+                    Text(
+                        text = aspectRatio,
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = NeonPurple,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+
+            // Preview Surface / Frame with aspect ratio and play button
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(180.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color.Black)
+                    .border(0.5.dp, CinematicBorder, RoundedCornerShape(10.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                if (hasVideo) {
+                    ContentFrame(
+                        player = exoPlayer,
+                        surfaceType = SURFACE_TYPE_TEXTURE_VIEW,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    // Aspect ratio letterbox simulation if crop active
+                    if (aspectRatio == "9:16") {
+                        Row(modifier = Modifier.fillMaxSize()) {
+                            Box(modifier = Modifier.weight(0.28f).fillMaxHeight().background(Color.Black.copy(alpha = 0.82f)))
+                            Spacer(modifier = Modifier.weight(0.44f))
+                            Box(modifier = Modifier.weight(0.28f).fillMaxHeight().background(Color.Black.copy(alpha = 0.82f)))
+                        }
+                    } else if (aspectRatio == "1:1") {
+                        Row(modifier = Modifier.fillMaxSize()) {
+                            Box(modifier = Modifier.weight(0.18f).fillMaxHeight().background(Color.Black.copy(alpha = 0.82f)))
+                            Spacer(modifier = Modifier.weight(0.64f))
+                            Box(modifier = Modifier.weight(0.18f).fillMaxHeight().background(Color.Black.copy(alpha = 0.82f)))
+                        }
+                    }
+
+                    // Play/Pause button
+                    IconButton(
+                        onClick = onTogglePlay,
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .size(48.dp)
+                            .background(Color.Black.copy(alpha = 0.65f), CircleShape)
+                            .border(1.dp, NeonCyan, CircleShape)
+                            .testTag("export_preview_play_toggle_btn")
+                    ) {
+                        Icon(
+                            imageVector = if (isPlaying) Icons.Outlined.Pause else Icons.Outlined.PlayCircle,
+                            contentDescription = if (isPlaying) "Jeda" else "Putar pratinjau",
+                            tint = NeonCyan,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
+                } else {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.MovieFilter,
+                            contentDescription = null,
+                            tint = CinematicTextSecondary,
+                            modifier = Modifier.size(32.dp)
+                        )
+                        Text(
+                            text = "Pratinjau Simulasi (Tanpa Media)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = CinematicTextSecondary
+                        )
+                    }
+                }
+
+                // Filter & LUT Badge overlay
+                Surface(
+                    color = Color.Black.copy(alpha = 0.72f),
+                    shape = RoundedCornerShape(4.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(8.dp)
+                ) {
+                    Text(
+                        text = "${project.activeFilter} · ${project.selectedLutFilter.substringBefore(" Pro")}",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                        color = Color.White,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+
+            // Accurate Estimator Stats Bar
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    color = CinematicSurface,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(0.5.dp, CinematicBorder),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Column(modifier = Modifier.padding(8.dp)) {
+                        Text(
+                            text = "Estimasi Ukuran",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            color = CinematicTextSecondary
+                        )
+                        Text(
+                            text = String.format("%.1f MB", estimatedMb),
+                            style = MonoTimecodeStyle.copy(fontSize = 13.sp),
+                            color = NeonCyan,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                Surface(
+                    color = CinematicSurface,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(0.5.dp, CinematicBorder),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Column(modifier = Modifier.padding(8.dp)) {
+                        Text(
+                            text = "Waktu Render",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            color = CinematicTextSecondary
+                        )
+                        Text(
+                            text = "~$estimatedRenderSec dtk",
+                            style = MonoTimecodeStyle.copy(fontSize = 13.sp),
+                            color = NeonPurple,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+                Surface(
+                    color = CinematicSurface,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(0.5.dp, CinematicBorder),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Column(modifier = Modifier.padding(8.dp)) {
+                        Text(
+                            text = "Bitrate Target",
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            color = CinematicTextSecondary
+                        )
+                        Text(
+                            text = "${selectedBitrate.toInt()} Mbps",
+                            style = MonoTimecodeStyle.copy(fontSize = 13.sp),
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                 }
             }

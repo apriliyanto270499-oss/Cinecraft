@@ -74,6 +74,7 @@ import com.example.data.VideoProjectEntity
 import com.example.editor.EasingCurvePresets
 import com.example.editor.TextOverlayEngine
 import com.example.editor.TextOverlayItem
+import com.example.editor.TimelineClip
 import com.example.editor.formatTimecode
 import com.example.ui.theme.AccentRed
 import com.example.ui.theme.CinematicBorder
@@ -92,6 +93,7 @@ fun FullscreenPreviewOverlay(
     project: VideoProjectEntity,
     exoPlayer: ExoPlayer,
     hasAnyVideo: Boolean,
+    clips: List<TimelineClip> = emptyList(),
     textOverlays: List<TextOverlayItem>,
     playheadMs: Long,
     totalTimelineMs: Long,
@@ -165,6 +167,11 @@ fun FullscreenPreviewOverlay(
                 surfaceType = SURFACE_TYPE_TEXTURE_VIEW,
                 contentScale = ContentScale.Fit,
                 modifier = Modifier.fillMaxSize()
+            )
+            CinematicTransitionOverlay(
+                transitionEffect = project.transitionEffect,
+                clips = clips,
+                playheadMs = playheadMs
             )
         } else {
             Box(

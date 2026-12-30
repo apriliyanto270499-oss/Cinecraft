@@ -777,29 +777,47 @@ fun EnhancedTimelineContent(
 
                                         // Inline Transition Pill directly between adjacent clips
                                         if (idx < clips.lastIndex) {
+                                            val nextClipId = clips[idx + 1].id
+                                            val seamMs = TimelineEngine.clipStartOnTimelineMs(clips, nextClipId)
+                                            val isPlayheadAtSeam = kotlin.math.abs(playheadMs - seamMs) <= 400L
                                             Box(
                                                 modifier = Modifier
-                                                    .width(24.dp)
+                                                    .width(28.dp)
                                                     .fillMaxHeight()
-                                                    .clickable(onClick = onOpenTransitions)
-                                                    .testTag("clip_transition_pill_$idx"),
+                                                    .zIndex(2f),
                                                 contentAlignment = Alignment.Center
                                             ) {
                                                 Surface(
-                                                    color = if (hasTransition) NeonCyan.copy(alpha = 0.22f) else CinematicCard,
+                                                    color = when {
+                                                        isPlayheadAtSeam -> NeonCyan
+                                                        hasTransition -> NeonPurple
+                                                        else -> CinematicCard
+                                                    },
                                                     shape = RoundedCornerShape(6.dp),
                                                     border = BorderStroke(
-                                                        width = 1.dp,
-                                                        color = if (hasTransition) NeonCyan else CinematicBorder
+                                                        width = if (isPlayheadAtSeam || hasTransition) 1.5.dp else 0.75.dp,
+                                                        color = if (isPlayheadAtSeam) Color.White else if (hasTransition) NeonCyan else CinematicBorder
                                                     ),
-                                                    modifier = Modifier.size(20.dp)
+                                                    modifier = Modifier
+                                                        .minimumInteractiveComponentSize()
+                                                        .size(26.dp)
+                                                        .clip(RoundedCornerShape(6.dp))
+                                                        .clickable {
+                                                            onSeekPlayhead(seamMs)
+                                                            onOpenTransitions()
+                                                        }
+                                                        .testTag("clip_transition_pill_$idx")
                                                 ) {
                                                     Box(contentAlignment = Alignment.Center) {
                                                         Icon(
                                                             imageVector = Icons.Outlined.SwapHoriz,
-                                                            contentDescription = "Atur transisi antar klip",
-                                                            tint = if (hasTransition) NeonCyan else CinematicTextSecondary,
-                                                            modifier = Modifier.size(12.dp)
+                                                            contentDescription = "Atur transisi: ${project.transitionEffect}",
+                                                            tint = when {
+                                                                isPlayheadAtSeam -> Color.Black
+                                                                hasTransition -> Color.White
+                                                                else -> CinematicTextSecondary
+                                                            },
+                                                            modifier = Modifier.size(14.dp)
                                                         )
                                                     }
                                                 }

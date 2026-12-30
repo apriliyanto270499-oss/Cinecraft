@@ -118,6 +118,8 @@ import androidx.compose.material.icons.outlined.TextFields
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material.icons.outlined.Videocam
+import androidx.compose.material.icons.outlined.BrightnessMedium
+import androidx.compose.material.icons.outlined.RecordVoiceOver
 import androidx.compose.material.icons.outlined.VolumeOff
 import androidx.compose.material.icons.outlined.VolumeUp
 import androidx.compose.material.icons.outlined.WbSunny
@@ -166,6 +168,8 @@ import com.example.editor.TextOverlayEngine
 import com.example.editor.TextOverlayItem
 import com.example.editor.TimelineClip
 import com.example.editor.TimelineEngine
+import com.example.editor.VoiceoverCue
+import com.example.editor.VoiceoverViewModel
 import com.example.editor.formatTimecode
 import com.example.ui.theme.AccentRed
 import com.example.ui.theme.CinematicBorder
@@ -708,11 +712,14 @@ fun EditorScreen(
 
     val autoCaptionViewModel: AutoCaptionViewModel = viewModel(key = "auto_caption_${project.id}")
     val sceneDetectionViewModel: SceneDetectionViewModel = viewModel(key = "scene_detect_${project.id}")
+    val voiceoverViewModel: VoiceoverViewModel = viewModel(key = "voiceover_${project.id}")
     LaunchedEffect(project.id) {
         autoCaptionViewModel.reset()
         sceneDetectionViewModel.reset()
+        voiceoverViewModel.reset()
     }
     var showSceneDetectSheet by remember { mutableStateOf(false) }
+    var showVoiceoverSheet by remember { mutableStateOf(false) }
 
     val canUndoNow = remember(historyRevision) { historyManager.canUndo }
     val canRedoNow = remember(historyRevision) { historyManager.canRedo }
@@ -957,6 +964,11 @@ fun EditorScreen(
                                 surfaceType = SURFACE_TYPE_TEXTURE_VIEW,
                                 contentScale = ContentScale.Fit,
                                 modifier = Modifier.fillMaxSize()
+                            )
+                            CinematicTransitionOverlay(
+                                transitionEffect = currentProject.transitionEffect,
+                                clips = clips,
+                                playheadMs = playheadMs
                             )
                         }
                         hasAnyVideo -> {
@@ -1699,6 +1711,14 @@ fun EditorScreen(
                 }
                 item {
                     ToolbarButton(
+                        icon = Icons.Outlined.RecordVoiceOver,
+                        label = "AI Naskah",
+                        testTag = "tool_voiceover_btn",
+                        onClick = { showVoiceoverSheet = true }
+                    )
+                }
+                item {
+                    ToolbarButton(
                         icon = Icons.Outlined.TextFields,
                         label = "Teks",
                         testTag = "tool_text_btn",
@@ -2020,6 +2040,7 @@ fun EditorScreen(
                     item { ToolbarButton(Icons.Outlined.LibraryMusic, "Musik & Vol", "tool_audio_eq_btn", isActive = !currentProject.audioTrackUri.isNullOrBlank()) { showAudioSheet = true } }
                 }
                 item { ToolbarButton(Icons.Outlined.Mic, "AI Audio", "tool_ai_audio_btn") { showAiAudioStudioSheet = true } }
+                item { ToolbarButton(Icons.Outlined.RecordVoiceOver, "AI Naskah", "tool_voiceover_btn_audio") { showVoiceoverSheet = true } }
                 item { ToolbarButton(Icons.Outlined.GraphicEq, "Efek Suara", "tool_voice_btn") { showVoiceSheet = true } }
                 item { ToolbarButton(Icons.Outlined.FlashOn, "Auto Beat", "tool_auto_beat_btn", isActive = currentProject.autoBeatEnabled) { showAutoBeatSheet = true } }
             }
@@ -2034,6 +2055,7 @@ fun EditorScreen(
                 item { ToolbarButton(Icons.Outlined.WorkspacePremium, "Aset LUT", "tool_premium_assets_btn") { showPremiumAssetStudioSheet = true } }
             }
             if (selectedToolCategory == "Semua" || selectedToolCategory == "AI Studio") {
+                item { ToolbarButton(Icons.Outlined.RecordVoiceOver, "AI Naskah", "tool_voiceover_btn_ai") { showVoiceoverSheet = true } }
                 item { ToolbarButton(Icons.Outlined.Shield, "Stabilizer", "tool_stabilizer_btn") { showStabilizerSheet = true } }
                 item { ToolbarButton(Icons.Outlined.Crop, "Auto Reframe", "tool_auto_reframe_btn") { showAutoReframeSheet = true } }
                 item { ToolbarButton(Icons.Outlined.CenterFocusStrong, "Tracking", "tool_camera_tracking_btn") { showCameraTrackingSheet = true } }
@@ -3766,6 +3788,54 @@ fun EditorScreen(
             }
         }
 
+        // 6c. AI Voiceover & Narration Studio Sheet
+        if (showVoiceoverSheet) {
+            ModalBottomSheet(
+                onDismissRequest = {
+                    voiceoverViewModel.stopTts()
+                    showVoiceoverSheet = false
+                },
+                sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+                containerColor = CinematicSurface,
+                dragHandle = { BottomSheetDefaults.DragHandle(color = CinematicBorder) }
+            ) {
+                VoiceoverStudioSheetContent(
+                    project = currentProject,
+                    totalTimelineMs = totalTimelineMs,
+                    clipCount = clips.size,
+                    voiceoverViewModel = voiceoverViewModel,
+                    onApplyVoiceover = { cues, styleKey ->
+                        val newOverlays = cues.map { cue ->
+                            TextOverlayItem(
+                                id = cue.id,
+                                text = cue.text,
+                                startMs = cue.startMs,
+                                endMs = cue.endMs,
+                                style = styleKey
+                            )
+                        }
+                        val updated = currentProject.copy(
+                            layerTextVisible = true,
+                            animatedCaptionText = newOverlays.firstOrNull()?.text ?: currentProject.animatedCaptionText,
+                            updatedAt = System.currentTimeMillis()
+                        )
+                        commitEditFull(updated, clips, textOverlays + newOverlays, true)
+                        newOverlays.firstOrNull()?.let { first ->
+                            seekPlayheadTo(first.startMs)
+                        }
+                        showVoiceoverSheet = false
+                        scope.launch {
+                            snackbarHostState.showSnackbar("${newOverlays.size} narasi voiceover ditambahkan ke timeline")
+                        }
+                    },
+                    onDismiss = {
+                        voiceoverViewModel.stopTts()
+                        showVoiceoverSheet = false
+                    }
+                )
+            }
+        }
+
         // 7. Comprehensive AI Motion & Video Studio Sheet
         if (showAiMotionStudioSheet) {
             val sheetBaseline = remember { currentProject }
@@ -4504,6 +4574,14 @@ fun EditorScreen(
 
         // 17. Transition FX Sheet
         if (showTransitionSheet) {
+            val nearestSeam = run {
+                var accum = 0L
+                clips.dropLast(1).map {
+                    accum += it.effectiveDurationMs
+                    accum
+                }.minByOrNull { kotlin.math.abs(playheadMs - it) }
+            }
+
             ModalBottomSheet(
                 onDismissRequest = { showTransitionSheet = false },
                 containerColor = CinematicSurface
@@ -4511,33 +4589,128 @@ fun EditorScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
+                        .padding(horizontal = 24.dp, vertical = 14.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text("Transition Effects Studio", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-                    Spacer(modifier = Modifier.height(16.dp))
-                    val transitions = listOf("Cross Dissolve", "Glitch Cinematic", "Light Leak Fade", "Zoom Blur Warp", "Wipe Cinematic")
-                    transitions.forEach { trans ->
-                        Button(
-                            onClick = {
-                                commitEdit(
-                                    currentProject.copy(transitionEffect = trans, updatedAt = System.currentTimeMillis()),
-                                    clips,
-                                    true
-                                )
-                                showTransitionSheet = false
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (currentProject.transitionEffect == trans) NeonCyan else CinematicCard
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Outlined.SwapHoriz, contentDescription = null, tint = NeonCyan)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Studio Transisi Sinematik", color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                        }
+                        IconButton(onClick = { showTransitionSheet = false }) {
+                            Icon(Icons.Default.Close, contentDescription = "Tutup", tint = CinematicTextSecondary)
+                        }
+                    }
+
+                    Text(
+                        text = "Efek transisi visual otomatis yang aktif saat pemutaran melintasi sambungan antar klip di timeline.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = CinematicTextSecondary
+                    )
+
+                    val transitionPresets = listOf(
+                        Triple("Cross Dissolve", "Peleburan dua klip lembut & klasik bioskop", Icons.Outlined.SwapHoriz),
+                        Triple("Glitch Cinematic", "Distorsi scanline digital & chromatic aberration", Icons.Default.FlashOn),
+                        Triple("Light Leak Fade", "Kilau cahaya anamorphic & pendaran hangat", Icons.Default.WbSunny),
+                        Triple("Zoom Blur Warp", "Dorongan lensa optik cepat & motion blur", Icons.Default.BlurOn),
+                        Triple("Wipe Cinematic", "Pergeseran tirai horisontal modern", Icons.Outlined.MovieFilter),
+                        Triple("Fade Black", "Pudar ke hitam (Dip to Black) dramatis", Icons.Outlined.BrightnessMedium),
+                        Triple("Cut", "Potong langsung tanpa efek transisi", Icons.Outlined.ContentCut)
+                    )
+
+                    transitionPresets.forEach { (name, desc, icon) ->
+                        val isSelected = currentProject.transitionEffect.equals(name, ignoreCase = true)
+                        Surface(
+                            color = if (isSelected) NeonCyan.copy(alpha = 0.16f) else CinematicCard,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(
+                                width = if (isSelected) 1.5.dp else 0.75.dp,
+                                color = if (isSelected) NeonCyan else CinematicBorder
                             ),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 4.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    commitEdit(
+                                        currentProject.copy(transitionEffect = name, updatedAt = System.currentTimeMillis()),
+                                        clips,
+                                        true
+                                    )
+                                    if (nearestSeam != null) {
+                                        seekPlayheadTo((nearestSeam - 250L).coerceAtLeast(0L))
+                                    }
+                                }
+                                .testTag("transition_select_${name.replace(" ", "_")}")
                         ) {
-                            Text(trans, color = if (currentProject.transitionEffect == trans) Color.Black else Color.White)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    color = if (isSelected) NeonCyan else CinematicSurface,
+                                    shape = CircleShape,
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = icon,
+                                            contentDescription = null,
+                                            tint = if (isSelected) Color.Black else NeonCyan,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = name,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (isSelected) NeonCyan else Color.White,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = desc,
+                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                                        color = CinematicTextSecondary
+                                    )
+                                }
+                                if (isSelected) {
+                                    Surface(
+                                        color = NeonCyan,
+                                        shape = RoundedCornerShape(4.dp)
+                                    ) {
+                                        Text(
+                                            text = "AKTIF",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                                            color = Color.Black,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
-                    Spacer(modifier = Modifier.height(24.dp))
+
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Button(
+                        onClick = { showTransitionSheet = false },
+                        colors = ButtonDefaults.buttonColors(containerColor = NeonCyan),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                    ) {
+                        Text("Selesai", color = Color.Black, fontWeight = FontWeight.Bold)
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
                 }
             }
         }
@@ -5048,6 +5221,7 @@ fun EditorScreen(
                 project = currentProject,
                 exoPlayer = exoPlayer,
                 hasAnyVideo = hasAnyVideoForOverlay,
+                clips = clips,
                 textOverlays = textOverlays,
                 playheadMs = playheadMs,
                 totalTimelineMs = totalTimelineMs,
