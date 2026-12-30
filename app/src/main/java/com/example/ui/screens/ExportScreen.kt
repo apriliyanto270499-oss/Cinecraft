@@ -1,8 +1,14 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -17,6 +23,7 @@ import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.CropSquare
 import androidx.compose.material.icons.outlined.FileDownload
+import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.HighQuality
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.MovieFilter
@@ -62,8 +69,11 @@ import com.example.ui.util.AppWidthSizeClass
 import com.example.ui.util.isCompactHeight
 import com.example.ui.util.rememberStudioWindowSizeClass
 import com.example.ui.util.toWidthSizeClass
+import com.example.util.LocalSaveResult
 import com.example.util.Media3VideoProcessor
 import com.example.util.VideoExportOutcome
+import com.example.util.copyExportedVideoToUri
+import com.example.util.saveExportedVideoToGallery
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -87,6 +97,9 @@ fun ExportScreen(
     }
 
     val clips = remember(currentProject) { TimelineEngine.loadClips(currentProject) }
+    val hasExportableVideo = remember(currentProject.videoUri, clips) {
+        !currentProject.videoUri.isNullOrBlank() || clips.any { it.sourceUri.isNotBlank() }
+    }
     val totalDurationMs = remember(clips) { TimelineEngine.totalDurationMs(clips) }
 
     var selectedResolution by remember { mutableStateOf("1080p Full HD") }
@@ -161,13 +174,105 @@ fun ExportScreen(
     var isExportComplete by remember { mutableStateOf(false) }
     var exportError by remember { mutableStateOf<String?>(null) }
     var exportedShareUri by remember { mutableStateOf<Uri?>(null) }
+    var exportedFilePath by remember { mutableStateOf<String?>(null) }
     var exportedFileSizeMb by remember { mutableFloatStateOf(0f) }
+    var isSavingLocal by remember { mutableStateOf(false) }
+    var savedLocationLabel by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+
+    val performSaveToGallery: (String) -> Unit = { filePath ->
+        scope.launch {
+            isSavingLocal = true
+            when (val res = saveExportedVideoToGallery(context, filePath, currentProject.title)) {
+                is LocalSaveResult.Success -> {
+                    savedLocationLabel = res.locationLabel
+                    exportedShareUri = res.uri
+                    snackbarHostState.showSnackbar("Video tersimpan di ${res.locationLabel}")
+                }
+                is LocalSaveResult.Error -> {
+                    snackbarHostState.showSnackbar(res.message)
+                }
+            }
+            isSavingLocal = false
+        }
+    }
+
+    val legacyWritePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val path = exportedFilePath
+        if (granted && !path.isNullOrBlank()) {
+            performSaveToGallery(path)
+        } else if (!granted) {
+            scope.launch {
+                snackbarHostState.showSnackbar("Izin penyimpanan ditolak. Gunakan 'Simpan ke Folder Lain' untuk menyimpan manual.")
+            }
+        }
+    }
+
+    val createDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("video/mp4")
+    ) { destUri ->
+        val path = exportedFilePath
+        if (destUri != null && !path.isNullOrBlank()) {
+            scope.launch {
+                isSavingLocal = true
+                when (val res = copyExportedVideoToUri(context, path, destUri)) {
+                    is LocalSaveResult.Success -> {
+                        savedLocationLabel = res.locationLabel
+                        snackbarHostState.showSnackbar("Video disalin ke folder pilihan Anda")
+                    }
+                    is LocalSaveResult.Error -> {
+                        snackbarHostState.showSnackbar(res.message)
+                    }
+                }
+                isSavingLocal = false
+            }
+        }
+    }
+
+    val saveToGalleryAction: () -> Unit = {
+        val path = exportedFilePath
+        if (path.isNullOrBlank()) {
+            scope.launch {
+                snackbarHostState.showSnackbar("Belum ada file video hasil render untuk disimpan.")
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            performSaveToGallery(path)
+        } else {
+            val hasPermission = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasPermission) {
+                performSaveToGallery(path)
+            } else {
+                legacyWritePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            }
+        }
+    }
+
+    val saveToCustomFolderAction: () -> Unit = {
+        val path = exportedFilePath
+        if (path.isNullOrBlank()) {
+            scope.launch {
+                snackbarHostState.showSnackbar("Belum ada file video hasil render untuk disimpan.")
+            }
+        } else {
+            val safeName = currentProject.title
+                .replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                .take(30)
+                .ifBlank { "CineCraft_Video" }
+            createDocumentLauncher.launch("${safeName}.mp4")
+        }
+    }
 
     val startRenderAction: () -> Unit = {
         isExporting = true
         isExportComplete = false
         exportError = null
+        savedLocationLabel = null
+        exportedFilePath = null
         exportProgress = 0f
         val updatedBeforeExport = currentProject.copy(
             proResCodec = selectedCodec,
@@ -178,7 +283,7 @@ fun ExportScreen(
         currentProject = updatedBeforeExport
         onUpdateProject(updatedBeforeExport)
         scope.launch {
-            if (!currentProject.videoUri.isNullOrBlank()) {
+            if (hasExportableVideo) {
                 when (
                     val outcome = Media3VideoProcessor.exportProject(
                         context = context,
@@ -192,10 +297,21 @@ fun ExportScreen(
                 ) {
                     is VideoExportOutcome.Success -> {
                         exportedShareUri = outcome.contentUri
+                        exportedFilePath = outcome.filePath
                         exportedFileSizeMb = outcome.fileSizeMb
                         exportProgress = 1f
                         isExporting = false
                         isExportComplete = true
+
+                        // Auto-save to Gallery on API 29+ (zero permissions) or API 24-28 if permission granted.
+                        val canAutoSave = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ||
+                            ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.WRITE_EXTERNAL_STORAGE
+                            ) == PackageManager.PERMISSION_GRANTED
+                        if (canAutoSave) {
+                            performSaveToGallery(outcome.filePath)
+                        }
                     }
                     is VideoExportOutcome.Error -> {
                         exportError = outcome.message
@@ -305,7 +421,7 @@ fun ExportScreen(
                             durationLabel = formatTimecode(totalDurationMs)
                         )
 
-                        if (currentProject.videoUri.isNullOrBlank() && !isExporting && !isExportComplete) {
+                        if (!hasExportableVideo && !isExporting && !isExportComplete) {
                             ExportNoVideoWarningCard()
                         }
                         if (exportError != null && !isExporting) {
@@ -358,6 +474,11 @@ fun ExportScreen(
                                     selectedFps = selectedFps,
                                     selectedColorSpace = selectedColorSpace,
                                     exportedSizeMb = exportedFileSizeMb,
+                                    hasRenderedFile = !exportedFilePath.isNullOrBlank(),
+                                    isSavingLocal = isSavingLocal,
+                                    savedLocationLabel = savedLocationLabel,
+                                    onSaveToGallery = saveToGalleryAction,
+                                    onSaveToFolder = saveToCustomFolderAction,
                                     onShare = shareVideoAction,
                                     onBack = onBack,
                                     modifier = Modifier.fillMaxWidth()
@@ -447,7 +568,7 @@ fun ExportScreen(
                         durationLabel = formatTimecode(totalDurationMs)
                     )
 
-                    if (currentProject.videoUri.isNullOrBlank() && !isExporting && !isExportComplete) {
+                    if (!hasExportableVideo && !isExporting && !isExportComplete) {
                         ExportNoVideoWarningCard()
                     }
                     if (exportError != null && !isExporting) {
@@ -527,6 +648,11 @@ fun ExportScreen(
                                 selectedFps = selectedFps,
                                 selectedColorSpace = selectedColorSpace,
                                 exportedSizeMb = exportedFileSizeMb,
+                                hasRenderedFile = !exportedFilePath.isNullOrBlank(),
+                                isSavingLocal = isSavingLocal,
+                                savedLocationLabel = savedLocationLabel,
+                                onSaveToGallery = saveToGalleryAction,
+                                onSaveToFolder = saveToCustomFolderAction,
                                 onShare = shareVideoAction,
                                 onBack = onBack,
                                 modifier = Modifier
@@ -1286,6 +1412,11 @@ private fun ExportCompleteContent(
     selectedFps: String,
     selectedColorSpace: String,
     exportedSizeMb: Float,
+    hasRenderedFile: Boolean,
+    isSavingLocal: Boolean,
+    savedLocationLabel: String?,
+    onSaveToGallery: () -> Unit,
+    onSaveToFolder: () -> Unit,
     onShare: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier
@@ -1315,7 +1446,67 @@ private fun ExportCompleteContent(
             color = CinematicTextSecondary,
             textAlign = TextAlign.Center
         )
-        Spacer(modifier = Modifier.height(24.dp))
+        if (!savedLocationLabel.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(10.dp))
+            Surface(
+                color = NeonCyan.copy(alpha = 0.14f),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.45f))
+            ) {
+                Text(
+                    text = "Tersimpan di $savedLocationLabel",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = NeonCyan,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(20.dp))
+        if (hasRenderedFile) {
+            Button(
+                onClick = onSaveToGallery,
+                enabled = !isSavingLocal,
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = NeonCyan),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp)
+                    .testTag("save_to_gallery_btn")
+            ) {
+                if (isSavingLocal) {
+                    CircularProgressIndicator(
+                        color = Color.Black,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(18.dp)
+                    )
+                } else {
+                    Icon(Icons.Outlined.FileDownload, contentDescription = "Simpan ke Galeri", tint = Color.Black, modifier = Modifier.size(20.dp))
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = if (savedLocationLabel != null) "Simpan Salinan ke Galeri" else "Simpan ke Galeri",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = Color.Black,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = onSaveToFolder,
+                enabled = !isSavingLocal,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, CinematicBorder),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("save_to_folder_btn")
+            ) {
+                Icon(Icons.Outlined.FolderOpen, contentDescription = "Simpan ke Folder Lain", tint = CinematicTextPrimary, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Simpan ke Folder Lain", style = MaterialTheme.typography.labelLarge, color = CinematicTextPrimary)
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+        }
         Button(
             onClick = onShare,
             shape = RoundedCornerShape(12.dp),

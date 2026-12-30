@@ -400,7 +400,11 @@ object TextOverlayEngine {
 
     fun loadOverlays(project: VideoProjectEntity, totalTimelineMs: Long): List<TextOverlayItem> {
         if (project.textOverlaysJson.isNotBlank()) {
-            val parsed = deserializeOverlays(project.textOverlaysJson, totalTimelineMs)
+            val trimmed = project.textOverlaysJson.trim()
+            if (trimmed.startsWith("[")) {
+                return deserializeOverlays(trimmed, totalTimelineMs)
+            }
+            val parsed = deserializeOverlays(trimmed, totalTimelineMs)
             if (parsed.isNotEmpty()) return parsed
         }
         val initialText = project.animatedCaptionText.ifBlank { "Teks Video" }

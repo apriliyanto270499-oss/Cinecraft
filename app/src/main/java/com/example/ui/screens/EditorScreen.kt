@@ -96,6 +96,7 @@ import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Face
 import androidx.compose.material.icons.outlined.FilterAlt
 import androidx.compose.material.icons.outlined.FlashOn
+import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.LibraryAdd
@@ -132,8 +133,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -200,6 +203,7 @@ fun EditorScreen(
     isTabletop: Boolean = false
 ) {
     val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val widthClass = windowSizeClass.toWidthSizeClass()
@@ -211,6 +215,7 @@ fun EditorScreen(
     val initialTotalMs = remember(clips) { TimelineEngine.totalDurationMs(clips) }
     var textOverlays by remember { mutableStateOf(TextOverlayEngine.loadOverlays(project, initialTotalMs)) }
     var selectedTextOverlayId by remember { mutableStateOf(textOverlays.firstOrNull()?.id) }
+    var overlayText by remember(project.id) { mutableStateOf(textOverlays.firstOrNull()?.text ?: project.animatedCaptionText) }
     var selectedClipId by remember { mutableStateOf<String?>(null) }
     val historyManager = remember { EditorHistoryManager() }
     var historyRevision by remember { mutableIntStateOf(0) }
@@ -226,6 +231,9 @@ fun EditorScreen(
     var videoPlaybackError by remember { mutableStateOf<String?>(null) }
     var showQuickGuideBanner by remember(project.id) { mutableStateOf(!project.hasSeenQuickGuide) }
     var liveZoomHudVisible by remember { mutableStateOf(false) }
+    var isFullScreenPreview by remember { mutableStateOf(false) }
+    var zoomPersistVersion by remember { mutableIntStateOf(0) }
+    var pendingMusicSeekOnReady by remember { mutableStateOf(false) }
 
     val totalTimelineMs = remember(clips) { TimelineEngine.totalDurationMs(clips) }
     val activeClipPos = remember(clips, playheadMs) {
@@ -253,13 +261,28 @@ fun EditorScreen(
         commitEditFull(nextProject, nextClips, textOverlays, recordUndo)
     }
 
+    val commitFromBaseline: (VideoProjectEntity, VideoProjectEntity, List<TimelineClip>, Boolean) -> VideoProjectEntity =
+        { baselineProject, nextProject, nextClips, recordUndo ->
+            if (recordUndo && baselineProject != nextProject) {
+                historyManager.recordBeforeMutation(EditorSnapshot(baselineProject, clips, textOverlays))
+                historyRevision++
+            }
+            val syncedClipsProject = TimelineEngine.syncProjectFromClips(nextProject, nextClips)
+            val synced = TextOverlayEngine.syncProject(syncedClipsProject, textOverlays)
+            clips = nextClips
+            currentProject = synced
+            onSaveProject(synced)
+            synced
+        }
+
     val performUndo: () -> Unit = {
         historyManager.undo(EditorSnapshot(currentProject, clips, textOverlays))?.let { snapshot ->
             currentProject = snapshot.project
             clips = snapshot.clips
-            if (snapshot.textOverlays.isNotEmpty()) {
-                textOverlays = snapshot.textOverlays
-            }
+            textOverlays = snapshot.textOverlays
+            isMuted = snapshot.project.isAudioMuted
+            overlayText = snapshot.textOverlays.firstOrNull()?.text.orEmpty()
+            selectedTextOverlayId = snapshot.textOverlays.firstOrNull()?.id
             selectedClipId = null
             playheadMs = playheadMs.coerceIn(0L, TimelineEngine.totalDurationMs(snapshot.clips))
             historyRevision++
@@ -271,9 +294,10 @@ fun EditorScreen(
         historyManager.redo(EditorSnapshot(currentProject, clips, textOverlays))?.let { snapshot ->
             currentProject = snapshot.project
             clips = snapshot.clips
-            if (snapshot.textOverlays.isNotEmpty()) {
-                textOverlays = snapshot.textOverlays
-            }
+            textOverlays = snapshot.textOverlays
+            isMuted = snapshot.project.isAudioMuted
+            overlayText = snapshot.textOverlays.firstOrNull()?.text.orEmpty()
+            selectedTextOverlayId = snapshot.textOverlays.firstOrNull()?.id
             selectedClipId = null
             playheadMs = playheadMs.coerceIn(0L, TimelineEngine.totalDurationMs(snapshot.clips))
             historyRevision++
@@ -342,9 +366,22 @@ fun EditorScreen(
                 }
             }
         }
+        val musicListener = object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY && pendingMusicSeekOnReady) {
+                    pendingMusicSeekOnReady = false
+                    val musicDur = musicPlayer.duration
+                    if (musicDur > 0L && playheadMs > 0L) {
+                        musicPlayer.seekTo(playheadMs % musicDur)
+                    }
+                }
+            }
+        }
         exoPlayer.addListener(listener)
+        musicPlayer.addListener(musicListener)
         onDispose {
             exoPlayer.removeListener(listener)
+            musicPlayer.removeListener(musicListener)
             exoPlayer.release()
             musicPlayer.release()
         }
@@ -366,11 +403,14 @@ fun EditorScreen(
                             sourceUri = info.persistedUri
                         )
                         val newDurMs = info.durationSec.coerceAtLeast(1) * 1000L
-                        val updatedOverlays = textOverlays.map {
-                            it.copy(
-                                startMs = it.startMs.coerceIn(0L, (newDurMs - 500L).coerceAtLeast(0L)),
-                                endMs = newDurMs
+                        val updatedOverlays = textOverlays.map { overlay ->
+                            val originalDur = (overlay.endMs - overlay.startMs).coerceAtLeast(500L)
+                            val clampedStart = overlay.startMs.coerceIn(0L, (newDurMs - 500L).coerceAtLeast(0L))
+                            val clampedEnd = (clampedStart + originalDur).coerceIn(
+                                (clampedStart + 500L).coerceAtMost(newDurMs),
+                                newDurMs
                             )
+                            overlay.copy(startMs = clampedStart, endMs = clampedEnd)
                         }
                         val updated = currentProject.copy(
                             videoUri = info.persistedUri,
@@ -520,14 +560,29 @@ fun EditorScreen(
         val audioUri = currentProject.audioTrackUri
         if (!audioUri.isNullOrBlank()) {
             try {
+                pendingMusicSeekOnReady = playheadMs > 0L
                 musicPlayer.setMediaItem(MediaItem.fromUri(Uri.parse(audioUri)))
                 musicPlayer.prepare()
                 musicPlayer.playWhenReady = isPlaying
             } catch (_: Exception) {
+                pendingMusicSeekOnReady = false
             }
         } else {
+            pendingMusicSeekOnReady = false
             musicPlayer.stop()
             musicPlayer.clearMediaItems()
+        }
+    }
+
+    LaunchedEffect(zoomPersistVersion) {
+        if (zoomPersistVersion > 0) {
+            delay(300L)
+            val synced = TextOverlayEngine.syncProject(
+                TimelineEngine.syncProjectFromClips(currentProject, clips),
+                textOverlays
+            )
+            currentProject = synced
+            onSaveProject(synced)
         }
     }
 
@@ -651,17 +706,19 @@ fun EditorScreen(
     var showVoiceSheet by remember { mutableStateOf(false) }
     var showTextSheet by remember { mutableStateOf(false) }
 
-    var overlayText by remember(project.id) { mutableStateOf(textOverlays.firstOrNull()?.text ?: project.animatedCaptionText) }
-    var isGeneratingAvatar by remember { mutableStateOf(false) }
-    val autoCaptionViewModel: AutoCaptionViewModel = viewModel()
-    val sceneDetectionViewModel: SceneDetectionViewModel = viewModel()
+    val autoCaptionViewModel: AutoCaptionViewModel = viewModel(key = "auto_caption_${project.id}")
+    val sceneDetectionViewModel: SceneDetectionViewModel = viewModel(key = "scene_detect_${project.id}")
+    LaunchedEffect(project.id) {
+        autoCaptionViewModel.reset()
+        sceneDetectionViewModel.reset()
+    }
     var showSceneDetectSheet by remember { mutableStateOf(false) }
-    var downloadedLicense by remember { mutableStateOf(false) }
 
     val canUndoNow = remember(historyRevision) { historyManager.canUndo }
     val canRedoNow = remember(historyRevision) { historyManager.canRedo }
 
-    Scaffold(
+    Box(modifier = Modifier.fillMaxSize()) {
+        Scaffold(
         snackbarHost = {
             SnackbarHost(hostState = snackbarHostState) { data ->
                 Snackbar(
@@ -695,7 +752,11 @@ fun EditorScreen(
                 navigationIcon = {
                     IconButton(
                         onClick = {
-                            onSaveProject(TimelineEngine.syncProjectFromClips(currentProject, clips))
+                            val synced = TextOverlayEngine.syncProject(
+                                TimelineEngine.syncProjectFromClips(currentProject, clips),
+                                textOverlays
+                            )
+                            onSaveProject(synced)
                             onBack()
                         },
                         modifier = Modifier.testTag("editor_back_btn")
@@ -735,7 +796,10 @@ fun EditorScreen(
                     }
                     IconButton(
                         onClick = {
-                            val synced = TimelineEngine.syncProjectFromClips(currentProject, clips)
+                            val synced = TextOverlayEngine.syncProject(
+                                TimelineEngine.syncProjectFromClips(currentProject, clips),
+                                textOverlays
+                            )
                             currentProject = synced
                             onSaveProject(synced)
                             scope.launch { snackbarHostState.showSnackbar("Proyek disimpan") }
@@ -751,7 +815,10 @@ fun EditorScreen(
                     }
                     Button(
                         onClick = {
-                            val synced = TimelineEngine.syncProjectFromClips(currentProject, clips)
+                            val synced = TextOverlayEngine.syncProject(
+                                TimelineEngine.syncProjectFromClips(currentProject, clips),
+                                textOverlays
+                            )
                             currentProject = synced
                             onSaveProject(synced)
                             onOpenExport()
@@ -811,7 +878,7 @@ fun EditorScreen(
                                         liveZoomHudVisible = true
                                         val nextZoom = (currentProject.zoomScale * zoom).coerceIn(0.8f, 3.0f)
                                         currentProject = currentProject.copy(zoomScale = nextZoom)
-                                        onSaveProject(TimelineEngine.syncProjectFromClips(currentProject, clips))
+                                        zoomPersistVersion++
                                     }
                                 }
                             }
@@ -884,13 +951,16 @@ fun EditorScreen(
                                 }
                             }
                         }
-                        hasAnyVideo -> {
+                        hasAnyVideo && !isFullScreenPreview -> {
                             ContentFrame(
                                 player = exoPlayer,
                                 surfaceType = SURFACE_TYPE_TEXTURE_VIEW,
                                 contentScale = ContentScale.Fit,
                                 modifier = Modifier.fillMaxSize()
                             )
+                        }
+                        hasAnyVideo -> {
+                            Box(modifier = Modifier.fillMaxSize().background(Color.Black))
                         }
                         else -> {
                             Column(
@@ -1191,6 +1261,35 @@ fun EditorScreen(
                                 }
                             }
                         }
+
+                        if (hasAnyVideo) {
+                            IconButton(
+                                onClick = {
+                                    liveZoomHudVisible = false
+                                    isFullScreenPreview = true
+                                },
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(end = 2.dp, bottom = topBarHeight + 2.dp)
+                                    .testTag("fullscreen_preview_btn")
+                            ) {
+                                Surface(
+                                    color = Color.Black.copy(alpha = 0.62f),
+                                    shape = CircleShape,
+                                    border = BorderStroke(0.75.dp, NeonCyan.copy(alpha = 0.55f)),
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Outlined.Fullscreen,
+                                            contentDescription = "Pratinjau layar penuh",
+                                            tint = NeonCyan,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     if (currentProject.videoScopesMode != "Off") {
@@ -1206,7 +1305,7 @@ fun EditorScreen(
                                         "Vectorscope" -> "False Color"
                                         else -> "Off"
                                     }
-                                    currentProject = currentProject.copy(videoScopesMode = nextMode)
+                                    commitEdit(currentProject.copy(videoScopesMode = nextMode), clips, false)
                                 },
                             color = Color.Black.copy(alpha = 0.86f),
                             shape = RoundedCornerShape(6.dp),
@@ -2258,8 +2357,12 @@ fun EditorScreen(
 
         // Pro 1. Studio Color Wheels (3-Way) & Video Scopes Sheet
         if (showColorWheelsScopesSheet) {
+            var sheetBaseline by remember { mutableStateOf(currentProject) }
             ModalBottomSheet(
-                onDismissRequest = { showColorWheelsScopesSheet = false },
+                onDismissRequest = {
+                    currentProject = sheetBaseline
+                    showColorWheelsScopesSheet = false
+                },
                 containerColor = CinematicSurface
             ) {
                 Column(
@@ -2375,12 +2478,17 @@ fun EditorScreen(
                     ) {
                         OutlinedButton(
                             onClick = {
-                                currentProject = currentProject.copy(
-                                    liftShadows = 0f,
-                                    gammaMidtones = 0f,
-                                    gainHighlights = 0f,
-                                    colorTemperature = 5600,
-                                    colorTint = 0f
+                                sheetBaseline = commitFromBaseline(
+                                    sheetBaseline,
+                                    currentProject.copy(
+                                        liftShadows = 0f,
+                                        gammaMidtones = 0f,
+                                        gainHighlights = 0f,
+                                        colorTemperature = 5600,
+                                        colorTint = 0f
+                                    ),
+                                    clips,
+                                    true
                                 )
                             },
                             modifier = Modifier.weight(1f)
@@ -2388,7 +2496,10 @@ fun EditorScreen(
                             Text("Reset", color = Color.LightGray)
                         }
                         Button(
-                            onClick = { showColorWheelsScopesSheet = false },
+                            onClick = {
+                                commitFromBaseline(sheetBaseline, currentProject, clips, true)
+                                showColorWheelsScopesSheet = false
+                            },
                             colors = ButtonDefaults.buttonColors(containerColor = NeonCyan),
                             modifier = Modifier.weight(2f)
                         ) {
@@ -2402,8 +2513,12 @@ fun EditorScreen(
 
         // Pro 2. Studio Masking & Blending Modes Pro Sheet
         if (showMaskBlendingSheet) {
+            val sheetBaseline = remember { currentProject }
             ModalBottomSheet(
-                onDismissRequest = { showMaskBlendingSheet = false },
+                onDismissRequest = {
+                    currentProject = sheetBaseline
+                    showMaskBlendingSheet = false
+                },
                 containerColor = CinematicSurface
             ) {
                 Column(
@@ -2499,7 +2614,10 @@ fun EditorScreen(
 
                     Spacer(modifier = Modifier.height(16.dp))
                     Button(
-                        onClick = { showMaskBlendingSheet = false },
+                        onClick = {
+                            commitFromBaseline(sheetBaseline, currentProject, clips, true)
+                            showMaskBlendingSheet = false
+                        },
                         colors = ButtonDefaults.buttonColors(containerColor = NeonCyan),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -2512,8 +2630,12 @@ fun EditorScreen(
 
         // Pro 3. Studio Shutter Angle & Motion Blur Sheet
         if (showShutterMotionBlurSheet) {
+            val sheetBaseline = remember { currentProject }
             ModalBottomSheet(
-                onDismissRequest = { showShutterMotionBlurSheet = false },
+                onDismissRequest = {
+                    currentProject = sheetBaseline
+                    showShutterMotionBlurSheet = false
+                },
                 containerColor = CinematicSurface
             ) {
                 Column(
@@ -2582,7 +2704,10 @@ fun EditorScreen(
 
                     Spacer(modifier = Modifier.height(18.dp))
                     Button(
-                        onClick = { showShutterMotionBlurSheet = false },
+                        onClick = {
+                            commitFromBaseline(sheetBaseline, currentProject, clips, true)
+                            showShutterMotionBlurSheet = false
+                        },
                         colors = ButtonDefaults.buttonColors(containerColor = NeonCyan),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -2595,8 +2720,12 @@ fun EditorScreen(
 
         // Pro 4. Studio Lensa Anamorphic & Framing Bioskop Sheet
         if (showAnamorphicFramingSheet) {
+            val sheetBaseline = remember { currentProject }
             ModalBottomSheet(
-                onDismissRequest = { showAnamorphicFramingSheet = false },
+                onDismissRequest = {
+                    currentProject = sheetBaseline
+                    showAnamorphicFramingSheet = false
+                },
                 containerColor = CinematicSurface
             ) {
                 Column(
@@ -2672,7 +2801,10 @@ fun EditorScreen(
 
                     Spacer(modifier = Modifier.height(18.dp))
                     Button(
-                        onClick = { showAnamorphicFramingSheet = false },
+                        onClick = {
+                            commitFromBaseline(sheetBaseline, currentProject, clips, true)
+                            showAnamorphicFramingSheet = false
+                        },
                         colors = ButtonDefaults.buttonColors(containerColor = NeonCyan),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -2685,12 +2817,17 @@ fun EditorScreen(
 
         // 1. Intuitive Layer Manager & Keyframe Animation Studio Sheet
         if (showKeyframeStudioSheet) {
+            var sheetBaseline by remember { mutableStateOf(currentProject) }
             var layerSheetTab by remember { mutableIntStateOf(0) }
             val isTextSolo = currentProject.layerTextVisible && !currentProject.layerVfxVisible && !currentProject.layerPiPVisible
             val isVfxSolo = !currentProject.layerTextVisible && currentProject.layerVfxVisible && !currentProject.layerPiPVisible
 
             ModalBottomSheet(
-                onDismissRequest = { showKeyframeStudioSheet = false },
+                onDismissRequest = {
+                    currentProject = sheetBaseline
+                    isMuted = sheetBaseline.isAudioMuted
+                    showKeyframeStudioSheet = false
+                },
                 containerColor = CinematicSurface
             ) {
                 Column(
@@ -2717,7 +2854,8 @@ fun EditorScreen(
                         }
                         TextButton(
                             onClick = {
-                                commitEdit(
+                                sheetBaseline = commitFromBaseline(
+                                    sheetBaseline,
                                     currentProject.copy(
                                         layerTextVisible = true,
                                         layerVfxVisible = true,
@@ -2760,13 +2898,21 @@ fun EditorScreen(
                         LayerStackRowCard(
                             badge = "V4",
                             title = "Teks & Caption",
-                            subtitle = if (currentProject.layerTextVisible) currentProject.animatedCaptionText else "Tersembunyi dari layar",
+                            subtitle = if (currentProject.layerTextVisible) {
+                                if (textOverlays.isEmpty()) "Belum ada teks"
+                                else "${textOverlays.size} teks · ${textOverlays.first().text}"
+                            } else "Tersembunyi dari layar",
                             isVisible = currentProject.layerTextVisible,
                             isSoloActive = isTextSolo,
                             accentColor = NeonPurple,
                             visibilityTestTag = "layer_toggle_text_btn",
                             onToggleVisibility = {
-                                commitEdit(currentProject.copy(layerTextVisible = !currentProject.layerTextVisible), clips, true)
+                                sheetBaseline = commitFromBaseline(
+                                    sheetBaseline,
+                                    currentProject.copy(layerTextVisible = !currentProject.layerTextVisible),
+                                    clips,
+                                    true
+                                )
                             },
                             onToggleSolo = {
                                 val nextProject = if (isTextSolo) {
@@ -2774,11 +2920,12 @@ fun EditorScreen(
                                 } else {
                                     currentProject.copy(layerTextVisible = true, layerVfxVisible = false, layerPiPVisible = false)
                                 }
-                                commitEdit(nextProject, clips, true)
+                                sheetBaseline = commitFromBaseline(sheetBaseline, nextProject, clips, true)
                             },
                             actionLabel = "Ubah",
                             onActionClick = {
-                                overlayText = currentProject.animatedCaptionText
+                                overlayText = textOverlays.firstOrNull()?.text.orEmpty()
+                                commitFromBaseline(sheetBaseline, currentProject, clips, true)
                                 showKeyframeStudioSheet = false
                                 showTextSheet = true
                             }
@@ -2794,7 +2941,12 @@ fun EditorScreen(
                             accentColor = NeonCyan,
                             visibilityTestTag = "layer_toggle_vfx_btn",
                             onToggleVisibility = {
-                                commitEdit(currentProject.copy(layerVfxVisible = !currentProject.layerVfxVisible), clips, true)
+                                sheetBaseline = commitFromBaseline(
+                                    sheetBaseline,
+                                    currentProject.copy(layerVfxVisible = !currentProject.layerVfxVisible),
+                                    clips,
+                                    true
+                                )
                             },
                             onToggleSolo = {
                                 val nextProject = if (isVfxSolo) {
@@ -2802,10 +2954,11 @@ fun EditorScreen(
                                 } else {
                                     currentProject.copy(layerTextVisible = false, layerVfxVisible = true, layerPiPVisible = false)
                                 }
-                                commitEdit(nextProject, clips, true)
+                                sheetBaseline = commitFromBaseline(sheetBaseline, nextProject, clips, true)
                             },
                             actionLabel = "Filter",
                             onActionClick = {
+                                commitFromBaseline(sheetBaseline, currentProject, clips, true)
                                 showKeyframeStudioSheet = false
                                 showFilterSheet = true
                             }
@@ -2821,11 +2974,17 @@ fun EditorScreen(
                             accentColor = NeonPurple,
                             visibilityTestTag = "layer_toggle_pip_btn",
                             onToggleVisibility = {
-                                commitEdit(currentProject.copy(layerPiPVisible = !currentProject.layerPiPVisible), clips, true)
+                                sheetBaseline = commitFromBaseline(
+                                    sheetBaseline,
+                                    currentProject.copy(layerPiPVisible = !currentProject.layerPiPVisible),
+                                    clips,
+                                    true
+                                )
                             },
                             onToggleSolo = null,
                             actionLabel = "Mask",
                             onActionClick = {
+                                commitFromBaseline(sheetBaseline, currentProject, clips, true)
                                 showKeyframeStudioSheet = false
                                 showMaskBlendingSheet = true
                             }
@@ -2863,11 +3022,17 @@ fun EditorScreen(
                             visibilityTestTag = "layer_toggle_audio_btn",
                             onToggleVisibility = {
                                 isMuted = !isMuted
-                                commitEdit(currentProject.copy(isAudioMuted = isMuted), clips, true)
+                                sheetBaseline = commitFromBaseline(
+                                    sheetBaseline,
+                                    currentProject.copy(isAudioMuted = isMuted),
+                                    clips,
+                                    true
+                                )
                             },
                             onToggleSolo = null,
                             actionLabel = "Audio",
                             onActionClick = {
+                                commitFromBaseline(sheetBaseline, currentProject, clips, true)
                                 showKeyframeStudioSheet = false
                                 showAudioSheet = true
                             }
@@ -2912,7 +3077,8 @@ fun EditorScreen(
                                     selected = kotlin.math.abs(currentProject.keyframeScale - scaleVal) < 0.03f &&
                                         kotlin.math.abs(currentProject.keyframePositionX - pos.first) < 1f,
                                     onClick = {
-                                        commitEdit(
+                                        sheetBaseline = commitFromBaseline(
+                                            sheetBaseline,
                                             currentProject.copy(
                                                 keyframeScale = scaleVal,
                                                 keyframePositionX = pos.first,
@@ -2960,14 +3126,19 @@ fun EditorScreen(
                         EasingCurveInspector(
                             selectedLabel = currentProject.keyframeInterpolation,
                             onSelectCurve = { preset ->
-                                commitEdit(currentProject.copy(keyframeInterpolation = preset.storageLabel), clips, true)
+                                sheetBaseline = commitFromBaseline(
+                                    sheetBaseline,
+                                    currentProject.copy(keyframeInterpolation = preset.storageLabel),
+                                    clips,
+                                    true
+                                )
                             }
                         )
                     }
 
                     Button(
                         onClick = {
-                            onSaveProject(TimelineEngine.syncProjectFromClips(currentProject, clips))
+                            commitFromBaseline(sheetBaseline, currentProject, clips, true)
                             showKeyframeStudioSheet = false
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = NeonCyan),
@@ -2984,8 +3155,12 @@ fun EditorScreen(
 
         // 2. Studio Aset, Efek & Template Premium Sheet
         if (showPremiumAssetStudioSheet) {
+            val sheetBaseline = remember { currentProject }
             ModalBottomSheet(
-                onDismissRequest = { showPremiumAssetStudioSheet = false },
+                onDismissRequest = {
+                    currentProject = sheetBaseline
+                    showPremiumAssetStudioSheet = false
+                },
                 containerColor = CinematicSurface
             ) {
                 Column(
@@ -3022,13 +3197,18 @@ fun EditorScreen(
                             )
                             Spacer(modifier = Modifier.height(8.dp))
                             Button(
-                                onClick = { downloadedLicense = true },
+                                onClick = {
+                                    clipboardManager.setText(AnnotatedString(currentProject.commercialCertId))
+                                    scope.launch {
+                                        snackbarHostState.showSnackbar("ID Lisensi disalin: ${currentProject.commercialCertId}")
+                                    }
+                                },
                                 colors = ButtonDefaults.buttonColors(containerColor = NeonPurple),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
-                                Icon(Icons.Default.Download, contentDescription = "Download", tint = Color.White, modifier = Modifier.size(14.dp))
+                                Icon(Icons.Default.ContentCopy, contentDescription = "Salin ID Lisensi", tint = Color.White, modifier = Modifier.size(14.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text(if (downloadedLicense) "Sertifikat Lisensi Terunduh (${currentProject.commercialCertId})" else "Unduh Sertifikat Lisensi PDF", color = Color.White, fontSize = 11.sp)
+                                Text("Salin ID Lisensi (${currentProject.commercialCertId})", color = Color.White, fontSize = 11.sp)
                             }
                         }
                     }
@@ -3148,7 +3328,10 @@ fun EditorScreen(
 
                     Spacer(modifier = Modifier.height(20.dp))
                     Button(
-                        onClick = { showPremiumAssetStudioSheet = false },
+                        onClick = {
+                            commitFromBaseline(sheetBaseline, currentProject, clips, true)
+                            showPremiumAssetStudioSheet = false
+                        },
                         colors = ButtonDefaults.buttonColors(containerColor = NeonCyan),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -3161,8 +3344,12 @@ fun EditorScreen(
 
         // 3. AI Image & Background Studio Sheet
         if (showAiImageBackgroundSheet) {
+            val sheetBaseline = remember { currentProject }
             ModalBottomSheet(
-                onDismissRequest = { showAiImageBackgroundSheet = false },
+                onDismissRequest = {
+                    currentProject = sheetBaseline
+                    showAiImageBackgroundSheet = false
+                },
                 containerColor = CinematicSurface
             ) {
                 Column(
@@ -3299,7 +3486,10 @@ fun EditorScreen(
 
                     Spacer(modifier = Modifier.height(20.dp))
                     Button(
-                        onClick = { showAiImageBackgroundSheet = false },
+                        onClick = {
+                            commitFromBaseline(sheetBaseline, currentProject, clips, true)
+                            showAiImageBackgroundSheet = false
+                        },
                         colors = ButtonDefaults.buttonColors(containerColor = NeonCyan),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -3312,8 +3502,12 @@ fun EditorScreen(
 
         // 4. AI Relight (Nyalakan Kembali) Sheet
         if (showAiRelightSheet) {
+            val sheetBaseline = remember { currentProject }
             ModalBottomSheet(
-                onDismissRequest = { showAiRelightSheet = false },
+                onDismissRequest = {
+                    currentProject = sheetBaseline
+                    showAiRelightSheet = false
+                },
                 containerColor = CinematicSurface
             ) {
                 Column(
@@ -3370,7 +3564,10 @@ fun EditorScreen(
 
                     Spacer(modifier = Modifier.height(20.dp))
                     Button(
-                        onClick = { showAiRelightSheet = false },
+                        onClick = {
+                            commitFromBaseline(sheetBaseline, currentProject, clips, true)
+                            showAiRelightSheet = false
+                        },
                         colors = ButtonDefaults.buttonColors(containerColor = NeonCyan),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -3383,8 +3580,12 @@ fun EditorScreen(
 
         // 5. AI Audio Studio Sheet
         if (showAiAudioStudioSheet) {
+            val sheetBaseline = remember { currentProject }
             ModalBottomSheet(
-                onDismissRequest = { showAiAudioStudioSheet = false },
+                onDismissRequest = {
+                    currentProject = sheetBaseline
+                    showAiAudioStudioSheet = false
+                },
                 containerColor = CinematicSurface
             ) {
                 Column(
@@ -3469,7 +3670,10 @@ fun EditorScreen(
 
                     Spacer(modifier = Modifier.height(20.dp))
                     Button(
-                        onClick = { showAiAudioStudioSheet = false },
+                        onClick = {
+                            commitFromBaseline(sheetBaseline, currentProject, clips, true)
+                            showAiAudioStudioSheet = false
+                        },
                         colors = ButtonDefaults.buttonColors(containerColor = NeonCyan),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -3492,6 +3696,7 @@ fun EditorScreen(
                     project = currentProject,
                     totalTimelineMs = totalTimelineMs,
                     captionViewModel = autoCaptionViewModel,
+                    fallbackVideoUri = clips.firstOrNull { it.sourceUri.isNotBlank() }?.sourceUri,
                     onApplyCaptions = { newOverlays, replaceExisting, langStorage, styleStorage ->
                         val merged = if (replaceExisting) {
                             newOverlays
@@ -3508,7 +3713,7 @@ fun EditorScreen(
                         commitEditFull(updatedProject, clips, merged, true)
                         selectedTextOverlayId = newOverlays.firstOrNull()?.id
                         newOverlays.firstOrNull()?.let { first ->
-                            playheadMs = first.startMs
+                            seekPlayheadTo(first.startMs)
                         }
                         showAnimatedCaptionSheet = false
                         scope.launch {
@@ -3553,7 +3758,7 @@ fun EditorScreen(
                         }
                     },
                     onJumpToTimelineMs = { ms ->
-                        playheadMs = ms.coerceIn(0L, totalTimelineMs)
+                        seekPlayheadTo(ms)
                         showSceneDetectSheet = false
                     },
                     onDismiss = { showSceneDetectSheet = false }
@@ -3563,8 +3768,12 @@ fun EditorScreen(
 
         // 7. Comprehensive AI Motion & Video Studio Sheet
         if (showAiMotionStudioSheet) {
+            val sheetBaseline = remember { currentProject }
             ModalBottomSheet(
-                onDismissRequest = { showAiMotionStudioSheet = false },
+                onDismissRequest = {
+                    currentProject = sheetBaseline
+                    showAiMotionStudioSheet = false
+                },
                 containerColor = CinematicSurface
             ) {
                 Column(
@@ -3628,7 +3837,10 @@ fun EditorScreen(
 
                     Spacer(modifier = Modifier.height(24.dp))
                     Button(
-                        onClick = { showAiMotionStudioSheet = false },
+                        onClick = {
+                            commitFromBaseline(sheetBaseline, currentProject, clips, true)
+                            showAiMotionStudioSheet = false
+                        },
                         colors = ButtonDefaults.buttonColors(containerColor = NeonCyan),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -3674,7 +3886,11 @@ fun EditorScreen(
                     trackingModes.forEach { mode ->
                         Button(
                             onClick = {
-                                currentProject = currentProject.copy(cameraTrackingMode = mode, updatedAt = System.currentTimeMillis())
+                                commitEdit(
+                                    currentProject.copy(cameraTrackingMode = mode, updatedAt = System.currentTimeMillis()),
+                                    clips,
+                                    true
+                                )
                                 showCameraTrackingSheet = false
                             },
                             colors = ButtonDefaults.buttonColors(
@@ -3727,7 +3943,11 @@ fun EditorScreen(
                         Button(
                             onClick = {
                                 val ratio = if ("9:16" in preset) "9:16" else if ("1:1" in preset) "1:1" else "16:9"
-                                currentProject = currentProject.copy(autoReframeMode = preset, aspectRatio = ratio, updatedAt = System.currentTimeMillis())
+                                commitEdit(
+                                    currentProject.copy(autoReframeMode = preset, aspectRatio = ratio, updatedAt = System.currentTimeMillis()),
+                                    clips,
+                                    true
+                                )
                                 showAutoReframeSheet = false
                             },
                             colors = ButtonDefaults.buttonColors(
@@ -3747,8 +3967,12 @@ fun EditorScreen(
 
         // 10. Stabilisasi Sheet
         if (showStabilizerSheet) {
+            val sheetBaseline = remember { currentProject }
             ModalBottomSheet(
-                onDismissRequest = { showStabilizerSheet = false },
+                onDismissRequest = {
+                    currentProject = sheetBaseline
+                    showStabilizerSheet = false
+                },
                 containerColor = CinematicSurface
             ) {
                 Column(
@@ -3794,7 +4018,10 @@ fun EditorScreen(
 
                     Spacer(modifier = Modifier.height(20.dp))
                     Button(
-                        onClick = { showStabilizerSheet = false },
+                        onClick = {
+                            commitFromBaseline(sheetBaseline, currentProject, clips, true)
+                            showStabilizerSheet = false
+                        },
                         colors = ButtonDefaults.buttonColors(containerColor = NeonCyan),
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -3807,8 +4034,12 @@ fun EditorScreen(
 
         // 11. AI Avatar Sheet
         if (showAiAvatarSheet) {
+            val sheetBaseline = remember { currentProject }
             ModalBottomSheet(
-                onDismissRequest = { showAiAvatarSheet = false },
+                onDismissRequest = {
+                    currentProject = sheetBaseline
+                    showAiAvatarSheet = false
+                },
                 containerColor = CinematicSurface
             ) {
                 Column(
@@ -3854,23 +4085,45 @@ fun EditorScreen(
 
                     Spacer(modifier = Modifier.height(16.dp))
 
-                    if (isGeneratingAvatar) {
-                        CircularProgressIndicator(color = NeonCyan)
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text("Sedang Merender Avatar AI...", color = Color.Gray, fontSize = 12.sp)
-                    } else {
-                        Button(
-                            onClick = {
-                                isGeneratingAvatar = true
-                                overlayText = "🎙️ [Avatar AI Aktif] ${currentProject.aiAvatarContent}"
-                                isGeneratingAvatar = false
-                                showAiAvatarSheet = false
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = NeonCyan),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("Hasilkan Video Avatar AI", color = Color.Black, fontWeight = FontWeight.Bold)
-                        }
+                    Button(
+                        onClick = {
+                            val labelText = "[Presenter: ${currentProject.aiAvatarContent}]"
+                            val created = TextOverlayEngine.createOverlayAt(
+                                playheadMs = playheadMs,
+                                totalTimelineMs = totalTimelineMs.coerceAtLeast(1000L)
+                            ).copy(text = labelText, style = "Cyberpunk")
+                            val updatedOverlays = textOverlays + created
+                            overlayText = labelText
+                            selectedTextOverlayId = created.id
+                            historyManager.recordBeforeMutation(EditorSnapshot(sheetBaseline, clips, textOverlays))
+                            historyRevision++
+                            commitEditFull(
+                                currentProject.copy(layerTextVisible = true, updatedAt = System.currentTimeMillis()),
+                                clips,
+                                updatedOverlays,
+                                false
+                            )
+                            showAiAvatarSheet = false
+                            scope.launch {
+                                snackbarHostState.showSnackbar("Label presenter ditambahkan ke timeline")
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = NeonCyan),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Tambahkan Label Presenter ke Timeline", color = Color.Black, fontWeight = FontWeight.Bold)
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = {
+                            commitFromBaseline(sheetBaseline, currentProject, clips, true)
+                            showAiAvatarSheet = false
+                            onOpenAiAssistant()
+                        },
+                        border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.6f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Buka Asisten AI untuk Naskah", color = NeonCyan)
                     }
                     Spacer(modifier = Modifier.height(24.dp))
                 }
@@ -3910,7 +4163,9 @@ fun EditorScreen(
                         Text("Aktifkan Auto Beat Snap", color = Color.White, fontSize = 15.sp)
                         Switch(
                             checked = currentProject.autoBeatEnabled,
-                            onCheckedChange = { currentProject = currentProject.copy(autoBeatEnabled = it) },
+                            onCheckedChange = {
+                                commitEdit(currentProject.copy(autoBeatEnabled = it), clips, true)
+                            },
                             colors = SwitchDefaults.colors(checkedThumbColor = NeonCyan, checkedTrackColor = NeonPurple)
                         )
                     }
@@ -3923,7 +4178,11 @@ fun EditorScreen(
                     presets.forEach { preset ->
                         Button(
                             onClick = {
-                                currentProject = currentProject.copy(beatPreset = preset, autoBeatEnabled = true, updatedAt = System.currentTimeMillis())
+                                commitEdit(
+                                    currentProject.copy(beatPreset = preset, autoBeatEnabled = true, updatedAt = System.currentTimeMillis()),
+                                    clips,
+                                    true
+                                )
                                 showAutoBeatSheet = false
                             },
                             colors = ButtonDefaults.buttonColors(
@@ -3967,8 +4226,12 @@ fun EditorScreen(
 
         // 14. Color Grading Sheet with 1-Tap Reset
         if (showColorGradeSheet) {
+            var sheetBaseline by remember { mutableStateOf(currentProject) }
             ModalBottomSheet(
-                onDismissRequest = { showColorGradeSheet = false },
+                onDismissRequest = {
+                    currentProject = sheetBaseline
+                    showColorGradeSheet = false
+                },
                 containerColor = CinematicSurface
             ) {
                 Column(
@@ -3985,7 +4248,8 @@ fun EditorScreen(
                         Text("Sesuaikan Warna", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                         TextButton(
                             onClick = {
-                                commitEdit(
+                                sheetBaseline = commitFromBaseline(
+                                    sheetBaseline,
                                     currentProject.copy(brightness = 1.0f, contrast = 1.0f, saturation = 1.0f),
                                     clips,
                                     true
@@ -4027,7 +4291,7 @@ fun EditorScreen(
                     Spacer(modifier = Modifier.height(16.dp))
                     Button(
                         onClick = {
-                            commitEdit(currentProject, clips, true)
+                            commitFromBaseline(sheetBaseline, currentProject, clips, true)
                             showColorGradeSheet = false
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = NeonCyan),
@@ -4042,8 +4306,12 @@ fun EditorScreen(
 
         // 15. Chroma Key Sheet
         if (showChromaKeySheet) {
+            val sheetBaseline = remember { currentProject }
             ModalBottomSheet(
-                onDismissRequest = { showChromaKeySheet = false },
+                onDismissRequest = {
+                    currentProject = sheetBaseline
+                    showChromaKeySheet = false
+                },
                 containerColor = CinematicSurface
             ) {
                 Column(
@@ -4078,7 +4346,10 @@ fun EditorScreen(
                     )
                     Spacer(modifier = Modifier.height(16.dp))
                     Button(
-                        onClick = { showChromaKeySheet = false },
+                        onClick = {
+                            commitFromBaseline(sheetBaseline, currentProject, clips, true)
+                            showChromaKeySheet = false
+                        },
                         colors = ButtonDefaults.buttonColors(containerColor = NeonCyan)
                     ) {
                         Text("Terapkan Chroma Key", color = Color.Black)
@@ -4090,8 +4361,12 @@ fun EditorScreen(
 
         // 16. Motion & Zoom Sheet with 1-Tap Reset
         if (showMotionSheet) {
+            var sheetBaseline by remember { mutableStateOf(currentProject) }
             ModalBottomSheet(
-                onDismissRequest = { showMotionSheet = false },
+                onDismissRequest = {
+                    currentProject = sheetBaseline
+                    showMotionSheet = false
+                },
                 containerColor = CinematicSurface
             ) {
                 Column(
@@ -4108,7 +4383,12 @@ fun EditorScreen(
                         Text("Crop, Zoom & Rotasi", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                         TextButton(
                             onClick = {
-                                commitEdit(currentProject.copy(zoomScale = 1.0f, rotationAngle = 0f), clips, true)
+                                sheetBaseline = commitFromBaseline(
+                                    sheetBaseline,
+                                    currentProject.copy(zoomScale = 1.0f, rotationAngle = 0f),
+                                    clips,
+                                    true
+                                )
                                 liveZoomHudVisible = false
                             },
                             modifier = Modifier.testTag("reset_motion_btn")
@@ -4139,7 +4419,7 @@ fun EditorScreen(
                     Spacer(modifier = Modifier.height(16.dp))
                     Button(
                         onClick = {
-                            commitEdit(currentProject, clips, true)
+                            commitFromBaseline(sheetBaseline, currentProject, clips, true)
                             showMotionSheet = false
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = NeonCyan),
@@ -4240,7 +4520,11 @@ fun EditorScreen(
                     transitions.forEach { trans ->
                         Button(
                             onClick = {
-                                currentProject = currentProject.copy(transitionEffect = trans, updatedAt = System.currentTimeMillis())
+                                commitEdit(
+                                    currentProject.copy(transitionEffect = trans, updatedAt = System.currentTimeMillis()),
+                                    clips,
+                                    true
+                                )
                                 showTransitionSheet = false
                             },
                             colors = ButtonDefaults.buttonColors(
@@ -4276,7 +4560,11 @@ fun EditorScreen(
                     voices.forEach { voice ->
                         Button(
                             onClick = {
-                                currentProject = currentProject.copy(voiceEffect = voice, updatedAt = System.currentTimeMillis())
+                                commitEdit(
+                                    currentProject.copy(voiceEffect = voice, updatedAt = System.currentTimeMillis()),
+                                    clips,
+                                    true
+                                )
                                 showVoiceSheet = false
                             },
                             colors = ButtonDefaults.buttonColors(
@@ -4296,8 +4584,15 @@ fun EditorScreen(
 
         // 19. Audio Mixer & Background Music Sheet
         if (showAudioSheet) {
+            var sheetBaseline by remember { mutableStateOf(currentProject) }
             ModalBottomSheet(
-                onDismissRequest = { showAudioSheet = false },
+                onDismissRequest = {
+                    currentProject = currentProject.copy(
+                        masterVolume = sheetBaseline.masterVolume,
+                        musicVolume = sheetBaseline.musicVolume
+                    )
+                    showAudioSheet = false
+                },
                 containerColor = CinematicSurface
             ) {
                 Column(
@@ -4316,7 +4611,8 @@ fun EditorScreen(
                         TextButton(
                             onClick = {
                                 isMuted = false
-                                commitEdit(
+                                sheetBaseline = commitFromBaseline(
+                                    sheetBaseline,
                                     currentProject.copy(
                                         masterVolume = 1.0f,
                                         musicVolume = 0.65f,
@@ -4374,7 +4670,8 @@ fun EditorScreen(
                                 if (!currentProject.audioTrackUri.isNullOrBlank()) {
                                     OutlinedButton(
                                         onClick = {
-                                            commitEdit(
+                                            sheetBaseline = commitFromBaseline(
+                                                sheetBaseline,
                                                 currentProject.copy(audioTrackUri = null, audioTrackName = "Tanpa Musik"),
                                                 clips,
                                                 true
@@ -4418,7 +4715,14 @@ fun EditorScreen(
                             val eq = eqs[idx]
                             FilterChip(
                                 selected = currentProject.audioEqualizer == eq,
-                                onClick = { commitEdit(currentProject.copy(audioEqualizer = eq), clips, true) },
+                                onClick = {
+                                    sheetBaseline = commitFromBaseline(
+                                        sheetBaseline,
+                                        currentProject.copy(audioEqualizer = eq),
+                                        clips,
+                                        true
+                                    )
+                                },
                                 label = { Text(eq, style = MaterialTheme.typography.labelSmall) },
                                 colors = FilterChipDefaults.filterChipColors(selectedContainerColor = NeonCyan, selectedLabelColor = Color.Black)
                             )
@@ -4427,7 +4731,7 @@ fun EditorScreen(
 
                     Button(
                         onClick = {
-                            commitEdit(currentProject, clips, true)
+                            commitFromBaseline(sheetBaseline, currentProject, clips, true)
                             showAudioSheet = false
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = NeonCyan),
@@ -4553,8 +4857,10 @@ fun EditorScreen(
                             onClick = {
                                 val s = playheadMs.coerceIn(0L, (maxTextTimelineMs - 500L).coerceAtLeast(0L))
                                 draftStartMs = s
-                                if (draftEndMs <= s + 500L) {
-                                    draftEndMs = (s + 4000L).coerceAtMost(maxTextTimelineMs)
+                                draftEndMs = if (draftEndMs <= s + 500L) {
+                                    (s + 4000L).coerceIn(s + 500L, maxTextTimelineMs)
+                                } else {
+                                    draftEndMs.coerceAtMost(maxTextTimelineMs)
                                 }
                             }
                         ) {
@@ -4583,20 +4889,23 @@ fun EditorScreen(
                         OutlinedButton(
                             onClick = {
                                 val targetId = activeEditItem?.id
-                                val updatedList = textOverlays.map {
-                                    if (it.id == targetId) it.copy(posXFraction = 0f, posYFraction = 0.30f) else it
+                                if (targetId != null) {
+                                    val updatedList = textOverlays.map {
+                                        if (it.id == targetId) it.copy(posXFraction = 0f, posYFraction = 0.30f) else it
+                                    }
+                                    commitEditFull(currentProject, clips, updatedList, true)
                                 }
-                                commitEditFull(currentProject, clips, updatedList, true)
                             },
                             modifier = Modifier.weight(1f)
                         ) {
                             Text("Reset Posisi", color = CinematicTextSecondary, maxLines = 1)
                         }
-                        if (textOverlays.size > 1 && activeEditItem != null) {
+                        if (activeEditItem != null) {
                             OutlinedButton(
                                 onClick = {
                                     val updatedList = textOverlays.filterNot { it.id == activeEditItem.id }
                                     selectedTextOverlayId = updatedList.firstOrNull()?.id
+                                    if (updatedList.isEmpty()) overlayText = ""
                                     commitEditFull(currentProject, clips, updatedList, true)
                                 },
                                 modifier = Modifier.weight(1f)
@@ -4730,6 +5039,41 @@ fun EditorScreen(
                     Spacer(modifier = Modifier.height(16.dp))
                 }
             }
+        }
+        }
+
+        if (isFullScreenPreview) {
+            val hasAnyVideoForOverlay = !currentProject.videoUri.isNullOrBlank() || clips.any { it.sourceUri.isNotBlank() }
+            FullscreenPreviewOverlay(
+                project = currentProject,
+                exoPlayer = exoPlayer,
+                hasAnyVideo = hasAnyVideoForOverlay,
+                textOverlays = textOverlays,
+                playheadMs = playheadMs,
+                totalTimelineMs = totalTimelineMs,
+                activeClipIndex = (activeClipPos?.clipIndex ?: 0).coerceIn(0, (clips.size - 1).coerceAtLeast(0)),
+                totalClipCount = clips.size,
+                isPlaying = isPlaying,
+                isMuted = isMuted,
+                onTogglePlay = { isPlaying = !isPlaying },
+                onToggleMute = {
+                    isMuted = !isMuted
+                    val updated = currentProject.copy(isAudioMuted = isMuted)
+                    currentProject = updated
+                    onSaveProject(updated)
+                },
+                onSeekTo = seekPlayheadTo,
+                onZoomChange = { zoomDelta ->
+                    val nextZoom = (currentProject.zoomScale * zoomDelta).coerceIn(0.8f, 3.0f)
+                    currentProject = currentProject.copy(zoomScale = nextZoom)
+                    zoomPersistVersion++
+                },
+                onResetZoom = {
+                    commitEdit(currentProject.copy(zoomScale = 1.0f), clips, true)
+                    liveZoomHudVisible = false
+                },
+                onExit = { isFullScreenPreview = false }
+            )
         }
     }
 }

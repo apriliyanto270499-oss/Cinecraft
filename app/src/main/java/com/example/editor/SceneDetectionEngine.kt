@@ -12,13 +12,11 @@ import android.os.Build
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.util.FirebaseAiErrorHelper
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.QuotaExceededException
-import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
@@ -44,13 +42,6 @@ private const val TAG = "SceneDetectionEngine"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
 private const val MAX_AI_CANDIDATES = 10
-
-private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
-private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
-private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
-    "unavailable", "overloaded", "high demand", "resource exhausted",
-    "resource_exhausted", "quota", "rate limit", "too many requests", "deadline exceeded"
-)
 
 enum class SceneSensitivity(
     val label: String,
@@ -162,19 +153,6 @@ class SceneDetectionViewModel : ViewModel() {
 
     private var scanJob: Job? = null
 
-    private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) return true
-        if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase()
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
-                return false
-            }
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
-        }
-        return false
-    }
-
     private suspend fun <T> runWithFallback(block: suspend (GenerativeModel) -> T): T {
         try {
             return withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryModel) }
@@ -184,7 +162,7 @@ class SceneDetectionViewModel : ViewModel() {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) throw e
+            if (!FirebaseAiErrorHelper.isTransientAiFailure(e)) throw e
             Log.w(TAG, "Primary scene model transient error; falling back", e)
         }
         return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackModel) }
@@ -238,44 +216,49 @@ class SceneDetectionViewModel : ViewModel() {
 
                 _uiState.value = SceneDetectionUiState.AnalyzingWithAi(candidates.size)
 
-                val contactSheet = withContext(Dispatchers.Default) {
-                    buildComparisonContactSheet(candidates)
-                }
-
-                val candidateDescriptions = candidates.mapIndexed { idx, cut ->
-                    "#${idx + 1}: t=${formatTimecode(cut.sourceTimeMs)}, visualDelta=${(cut.visualDeltaScore * 100).toInt()}%"
-                }.joinToString("\n")
-
-                val prompt = content {
-                    image(contactSheet)
-                    text(
-                        """
-                        You are a professional film editor inspecting candidate shot boundaries inside a single video clip.
-                        Each numbered horizontal row in the attached image shows TWO frames:
-                        LEFT = frame just BEFORE the candidate cut, RIGHT = frame just AFTER the candidate cut.
-
-                        Candidates:
-                        $candidateDescriptions
-
-                        For EVERY numbered row (#1 to #${candidates.size}):
-                        - Decide isRealCut = true ONLY if LEFT and RIGHT represent a genuine new shot, camera angle change, or scene/location change.
-                        - Mark isRealCut = false if it is merely camera shake, motion blur, blinking, or gradual lighting change in the same continuous shot.
-                        - Assign cutType ('Hard Cut', 'Angle Change', 'Scene Change', 'Dissolve', or 'Motion Only').
-                        - Assign a concise 2-3 word shotLabel describing what is visible in the RIGHT frame (in Bahasa Indonesia or simple visual words).
-                        - Provide confidence (0-100).
-                        """.trimIndent()
-                    )
-                }
-
-                val jsonString = runWithFallback { model ->
-                    val buffer = StringBuilder()
-                    model.generateContentStream(prompt).collect { chunk ->
-                        buffer.append(chunk.text.orEmpty())
+                val jsonString = try {
+                    val contactSheet = withContext(Dispatchers.Default) {
+                        buildComparisonContactSheet(candidates)
                     }
-                    buffer.toString()
-                }
+                    try {
+                        val candidateDescriptions = candidates.mapIndexed { idx, cut ->
+                            "#${idx + 1}: t=${formatTimecode(cut.sourceTimeMs)}, visualDelta=${(cut.visualDeltaScore * 100).toInt()}%"
+                        }.joinToString("\n")
 
-                contactSheet.recycle()
+                        val prompt = content {
+                            image(contactSheet)
+                            text(
+                                """
+                                You are a professional film editor inspecting candidate shot boundaries inside a single video clip.
+                                Each numbered horizontal row in the attached image shows TWO frames:
+                                LEFT = frame just BEFORE the candidate cut, RIGHT = frame just AFTER the candidate cut.
+
+                                Candidates:
+                                $candidateDescriptions
+
+                                For EVERY numbered row (#1 to #${candidates.size}):
+                                - Decide isRealCut = true ONLY if LEFT and RIGHT represent a genuine new shot, camera angle change, or scene/location change.
+                                - Mark isRealCut = false if it is merely camera shake, motion blur, blinking, or gradual lighting change in the same continuous shot.
+                                - Assign cutType ('Hard Cut', 'Angle Change', 'Scene Change', 'Dissolve', or 'Motion Only').
+                                - Assign a concise 2-3 word shotLabel describing what is visible in the RIGHT frame (in Bahasa Indonesia or simple visual words).
+                                - Provide confidence (0-100).
+                                """.trimIndent()
+                            )
+                        }
+
+                        runWithFallback { model ->
+                            val buffer = StringBuilder()
+                            model.generateContentStream(prompt).collect { chunk ->
+                                buffer.append(chunk.text.orEmpty())
+                            }
+                            buffer.toString()
+                        }
+                    } finally {
+                        if (!contactSheet.isRecycled) contactSheet.recycle()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                }
 
                 if (jsonString.isBlank()) {
                     _uiState.value = SceneDetectionUiState.Error(
@@ -340,7 +323,7 @@ class SceneDetectionViewModel : ViewModel() {
             } catch (e: Exception) {
                 Log.e(TAG, "Scene detection failed", e)
                 _uiState.value = SceneDetectionUiState.Error(
-                    e.localizedMessage ?: "Deteksi adegan gagal dijalankan."
+                    FirebaseAiErrorHelper.formatErrorMessage(e, "Deteksi adegan gagal dijalankan.")
                 )
             }
         }

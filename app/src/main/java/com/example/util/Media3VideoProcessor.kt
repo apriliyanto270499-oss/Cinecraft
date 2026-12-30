@@ -5,9 +5,11 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import androidx.core.content.FileProvider
+import androidx.media3.common.C
 import androidx.media3.common.Effect
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.audio.SpeedProvider
 import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.ChannelMixingAudioProcessor
 import androidx.media3.common.audio.ChannelMixingMatrix
@@ -78,21 +80,25 @@ object Media3VideoProcessor {
         }
 
         if (includeColorAndLut) {
-            // 2. Preset Filter Sinematik & LUT (with explicit Original guard)
-            val isOriginal = project.activeFilter.equals("Original", ignoreCase = true) ||
-                project.activeFilter.equals("Normal", ignoreCase = true) ||
+            // 2. Preset Filter Sinematik & LUT (match both activeFilter and selectedLutFilter)
+            val isFilterOriginal = project.activeFilter.isBlank() ||
+                project.activeFilter.equals("Original", ignoreCase = true) ||
+                project.activeFilter.equals("Normal", ignoreCase = true)
+            val isLutOriginal = project.selectedLutFilter.isBlank() ||
                 project.selectedLutFilter.startsWith("None", ignoreCase = true)
+            val isOriginal = isFilterOriginal && isLutOriginal
 
             if (!isOriginal) {
+                val combinedPreset = "${project.activeFilter} ${project.selectedLutFilter}"
                 when {
-                    "B&W" in project.activeFilter || "Noir" in project.activeFilter -> {
+                    "B&W" in combinedPreset || "Noir 35mm" in combinedPreset || "Monochrome" in combinedPreset -> {
                         effects.add(RgbFilter.createGrayscaleFilter())
                     }
-                    "Bleach" in project.activeFilter -> {
+                    "Bleach" in combinedPreset -> {
                         effects.add(Contrast(0.22f))
                         effects.add(HslAdjustment.Builder().adjustSaturation(-32f).build())
                     }
-                    "Emerald" in project.activeFilter || "Emerald" in project.selectedLutFilter -> {
+                    "Emerald" in combinedPreset -> {
                         effects.add(
                             RgbAdjustment.Builder()
                                 .setRedScale(0.90f)
@@ -101,7 +107,7 @@ object Media3VideoProcessor {
                                 .build()
                         )
                     }
-                    "Fuji" in project.activeFilter || "Eterna" in project.selectedLutFilter -> {
+                    "Fuji" in combinedPreset || "Eterna" in combinedPreset -> {
                         effects.add(
                             RgbAdjustment.Builder()
                                 .setRedScale(0.97f)
@@ -111,7 +117,7 @@ object Media3VideoProcessor {
                         )
                         effects.add(Contrast(-0.06f))
                     }
-                    "Anamorphic" in project.activeFilter -> {
+                    "Anamorphic" in combinedPreset -> {
                         effects.add(
                             RgbAdjustment.Builder()
                                 .setRedScale(0.90f)
@@ -120,7 +126,7 @@ object Media3VideoProcessor {
                                 .build()
                         )
                     }
-                    "Golden" in project.activeFilter -> {
+                    "Golden" in combinedPreset -> {
                         effects.add(
                             RgbAdjustment.Builder()
                                 .setRedScale(1.14f)
@@ -129,7 +135,7 @@ object Media3VideoProcessor {
                                 .build()
                         )
                     }
-                    "Vintage" in project.activeFilter || "Warm" in project.activeFilter -> {
+                    "Vintage" in combinedPreset || "Warm" in combinedPreset || "Kodak" in combinedPreset || "Portra" in combinedPreset -> {
                         effects.add(
                             RgbAdjustment.Builder()
                                 .setRedScale(1.12f)
@@ -138,7 +144,7 @@ object Media3VideoProcessor {
                                 .build()
                         )
                     }
-                    "Cyberpunk" in project.activeFilter || "Neon" in project.activeFilter -> {
+                    "Cyberpunk" in combinedPreset || "Neon" in combinedPreset -> {
                         effects.add(
                             RgbAdjustment.Builder()
                                 .setRedScale(0.95f)
@@ -148,7 +154,7 @@ object Media3VideoProcessor {
                         )
                         effects.add(HslAdjustment.Builder().adjustSaturation(28f).build())
                     }
-                    "Teal" in project.activeFilter || "Teal" in project.selectedLutFilter -> {
+                    "Teal" in combinedPreset -> {
                         effects.add(
                             RgbAdjustment.Builder()
                                 .setRedScale(1.08f)
@@ -157,7 +163,7 @@ object Media3VideoProcessor {
                                 .build()
                         )
                     }
-                    "HDR" in project.activeFilter -> {
+                    "HDR" in combinedPreset -> {
                         effects.add(Contrast(0.16f))
                         effects.add(HslAdjustment.Builder().adjustSaturation(18f).build())
                     }
@@ -241,6 +247,7 @@ object Media3VideoProcessor {
         onProgress: (Float) -> Unit
     ): VideoExportOutcome {
         val rawUri = project.videoUri?.takeIf { it.isNotBlank() }
+            ?: clips.firstOrNull { it.sourceUri.isNotBlank() }?.sourceUri
             ?: return VideoExportOutcome.Error("Tidak ada sumber video untuk dirender.")
 
         val targetHeight = when {
@@ -306,10 +313,17 @@ object Media3VideoProcessor {
                         emptyList()
                     }
 
-                    EditedMediaItem.Builder(mediaItem)
+                    val clipSpeed = clip.speed.coerceIn(0.25f, 4.0f)
+                    val itemBuilder = EditedMediaItem.Builder(mediaItem)
                         .setRemoveAudio(removeClipAudio)
                         .setEffects(Effects(audioProcessors, videoEffects))
-                        .build()
+                    if (abs(clipSpeed - 1.0f) > 0.02f) {
+                        itemBuilder.setSpeed(object : SpeedProvider {
+                            override fun getSpeed(timeUs: Long): Float = clipSpeed
+                            override fun getNextSpeedChangeTimeUs(timeUs: Long): Long = C.TIME_UNSET
+                        })
+                    }
+                    itemBuilder.build()
                 }
 
                 val musicUriStr = project.audioTrackUri?.takeIf { it.isNotBlank() }

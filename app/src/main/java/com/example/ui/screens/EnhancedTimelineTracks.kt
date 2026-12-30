@@ -669,6 +669,7 @@ fun EnhancedTimelineContent(
 
                                             Row(modifier = Modifier.fillMaxSize()) {
                                                 if (isSelected && !isDragging) {
+                                                    val currentZoom by rememberUpdatedState(timelineZoom)
                                                     Box(
                                                         modifier = Modifier
                                                             .width(16.dp)
@@ -679,12 +680,13 @@ fun EnhancedTimelineContent(
                                                                     onDragEnd = { onCommitClips(currentClips) }
                                                                 ) { change, dragAmount ->
                                                                     change.consume()
-                                                                    val deltaMs = (dragAmount * (28f / timelineZoom)).toLong()
+                                                                    val liveClip = currentClips.firstOrNull { it.id == clip.id } ?: return@detectHorizontalDragGestures
+                                                                    val deltaMs = (dragAmount * (28f / currentZoom.coerceAtLeast(0.5f))).toLong()
                                                                     val updatedClips = TimelineEngine.trimClip(
                                                                         clips = currentClips,
                                                                         clipId = clip.id,
-                                                                        newStartMs = clip.sourceStartMs + deltaMs,
-                                                                        newEndMs = clip.sourceEndMs,
+                                                                        newStartMs = liveClip.sourceStartMs + deltaMs,
+                                                                        newEndMs = liveClip.sourceEndMs,
                                                                         maxSourceDurationMs = clipMaxMs
                                                                     )
                                                                     onUpdateClipsLive(updatedClips)
@@ -741,6 +743,7 @@ fun EnhancedTimelineContent(
                                                 }
 
                                                 if (isSelected && !isDragging) {
+                                                    val currentZoom by rememberUpdatedState(timelineZoom)
                                                     Box(
                                                         modifier = Modifier
                                                             .width(16.dp)
@@ -751,12 +754,13 @@ fun EnhancedTimelineContent(
                                                                     onDragEnd = { onCommitClips(currentClips) }
                                                                 ) { change, dragAmount ->
                                                                     change.consume()
-                                                                    val deltaMs = (dragAmount * (28f / timelineZoom)).toLong()
+                                                                    val liveClip = currentClips.firstOrNull { it.id == clip.id } ?: return@detectHorizontalDragGestures
+                                                                    val deltaMs = (dragAmount * (28f / currentZoom.coerceAtLeast(0.5f))).toLong()
                                                                     val updatedClips = TimelineEngine.trimClip(
                                                                         clips = currentClips,
                                                                         clipId = clip.id,
-                                                                        newStartMs = clip.sourceStartMs,
-                                                                        newEndMs = clip.sourceEndMs + deltaMs,
+                                                                        newStartMs = liveClip.sourceStartMs,
+                                                                        newEndMs = liveClip.sourceEndMs + deltaMs,
                                                                         maxSourceDurationMs = clipMaxMs
                                                                     )
                                                                     onUpdateClipsLive(updatedClips)

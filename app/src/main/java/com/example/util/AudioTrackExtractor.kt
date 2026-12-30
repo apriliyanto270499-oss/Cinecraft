@@ -56,14 +56,16 @@ suspend fun extractAudioForTranscription(
     isStandaloneAudio: Boolean = false
 ): AudioExtractResult = withContext(Dispatchers.IO) {
     val uri = runCatching { Uri.parse(mediaUriString) }.getOrNull()
-        ?: return@withContext AudioExtractResult.Error("Invalid media URI.")
+        ?: return@withContext AudioExtractResult.Error("URI media tidak valid.")
 
     // For standalone audio files already small enough, read directly with detected MIME type.
     if (isStandaloneAudio) {
         try {
-            val detectedMime = context.contentResolver.getType(uri)
-                ?.takeIf { it.startsWith("audio/") }
-                ?: "audio/mpeg"
+            val detectedMime = normalizeAudioMimeType(
+                context.contentResolver.getType(uri)
+                    ?.takeIf { it.startsWith("audio/") }
+                    ?: "audio/mpeg"
+            )
             val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
                 val out = java.io.ByteArrayOutputStream()
                 val buf = ByteArray(16 * 1024)
@@ -74,16 +76,16 @@ suspend fun extractAudioForTranscription(
                     total += read
                     if (total > MAX_DIRECT_READ_BYTES) {
                         return@withContext AudioExtractResult.Error(
-                            "Audio file exceeds the 18 MB limit for transcription. Please trim or use a shorter clip."
+                            "File audio melebihi batas 18 MB untuk transkripsi. Potong atau gunakan klip yang lebih pendek."
                         )
                     }
                     out.write(buf, 0, read)
                 }
                 out.toByteArray()
-            } ?: return@withContext AudioExtractResult.Error("Unable to read selected audio file.")
+            } ?: return@withContext AudioExtractResult.Error("File audio yang dipilih tidak dapat dibaca.")
 
             if (bytes.isEmpty()) {
-                return@withContext AudioExtractResult.NoAudioTrack("Selected audio file is empty.")
+                return@withContext AudioExtractResult.NoAudioTrack("File audio yang dipilih kosong.")
             }
 
             val durationMs = readDurationMs(context, uri)
@@ -96,7 +98,7 @@ suspend fun extractAudioForTranscription(
         } catch (e: Exception) {
             Log.e(TAG, "Direct audio read failed", e)
             return@withContext AudioExtractResult.Error(
-                e.localizedMessage ?: "Failed to read audio file."
+                e.localizedMessage ?: "Gagal membaca file audio."
             )
         }
     }
@@ -123,7 +125,7 @@ suspend fun extractAudioForTranscription(
 
         if (audioTrackIndex < 0 || audioFormat == null) {
             return@withContext AudioExtractResult.NoAudioTrack(
-                "This video does not contain an audio track to transcribe."
+                "Video ini tidak memiliki track audio untuk ditranskripsikan."
             )
         }
 
@@ -164,7 +166,7 @@ suspend fun extractAudioForTranscription(
             bufferInfo.size = extractor.readSampleData(buffer, 0)
             if (bufferInfo.size < 0) break
 
-            val sampleTimeUs = extractor.sampleTime
+            val sampleTimeUs = extractor.sampleTime.coerceAtLeast(0L)
             if (sampleTimeUs > MAX_MUX_DURATION_US || writtenBytes + bufferInfo.size > MAX_INLINE_AUDIO_BYTES) {
                 wasTruncated = true
                 break
@@ -178,6 +180,14 @@ suspend fun extractAudioForTranscription(
             extractor.advance()
         }
 
+        if (writtenBytes == 0L) {
+            runCatching { muxer.release() }
+            muxer = null
+            return@withContext AudioExtractResult.NoAudioTrack(
+                "Tidak ditemukan sampel audio pada video ini."
+            )
+        }
+
         muxer.stop()
         muxer.release()
         muxer = null
@@ -185,7 +195,7 @@ suspend fun extractAudioForTranscription(
         val outputBytes = tempFile.readBytes()
         if (outputBytes.isEmpty()) {
             return@withContext AudioExtractResult.NoAudioTrack(
-                "No audio samples were found in this video."
+                "Tidak ditemukan sampel audio pada video ini."
             )
         }
 
@@ -201,7 +211,7 @@ suspend fun extractAudioForTranscription(
     } catch (e: Exception) {
         Log.e(TAG, "Audio demux failed for $mediaUriString", e)
         AudioExtractResult.Error(
-            e.localizedMessage ?: "Failed to extract audio from video track."
+            e.localizedMessage ?: "Gagal mengekstrak audio dari video."
         )
     } finally {
         runCatching { muxer?.release() }
@@ -247,13 +257,13 @@ private fun readSmallVideoFallback(
                 total += read
                 if (total > MAX_DIRECT_READ_BYTES) {
                     return AudioExtractResult.Error(
-                        "Unsupported video audio codec and clip exceeds 18 MB. Try an AAC/MP4 video or attach an MP3/M4A voiceover track."
+                        "Codec audio video belum didukung dan ukuran klip melebihi 18 MB. Gunakan video AAC/MP4 atau lampirkan file suara MP3/M4A."
                     )
                 }
                 out.write(buf, 0, read)
             }
             out.toByteArray()
-        } ?: return AudioExtractResult.Error("Unable to open video file.")
+        } ?: return AudioExtractResult.Error("Tidak dapat membuka file video.")
 
         AudioExtractResult.Success(
             audioBytes = bytes,
@@ -263,6 +273,18 @@ private fun readSmallVideoFallback(
         )
     } catch (e: Exception) {
         Log.e(TAG, "Video fallback read failed", e)
-        AudioExtractResult.Error(e.localizedMessage ?: "Failed to read media for transcription.")
+        AudioExtractResult.Error(e.localizedMessage ?: "Gagal membaca media untuk transkripsi.")
     }
 }
+
+private fun normalizeAudioMimeType(rawMime: String): String {
+    return when (rawMime.lowercase()) {
+        "audio/x-m4a", "audio/m4a", "audio/mp4a-latm" -> "audio/mp4"
+        "audio/x-wav", "audio/wave" -> "audio/wav"
+        "audio/x-mpeg", "audio/mp3" -> "audio/mpeg"
+        "audio/x-flac" -> "audio/flac"
+        "audio/x-ogg" -> "audio/ogg"
+        else -> rawMime
+    }
+}
+

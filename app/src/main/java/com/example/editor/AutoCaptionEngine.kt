@@ -5,14 +5,12 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.util.AudioExtractResult
+import com.example.util.FirebaseAiErrorHelper
 import com.example.util.extractAudioForTranscription
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.QuotaExceededException
-import com.google.firebase.ai.type.RequestTimeoutException
 import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
@@ -33,13 +31,6 @@ import java.util.UUID
 private const val TAG = "AutoCaptionEngine"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
-
-private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
-private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
-private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
-    "unavailable", "overloaded", "high demand", "resource exhausted",
-    "resource_exhausted", "quota", "rate limit", "too many requests", "deadline exceeded"
-)
 
 enum class CaptionAnimationPreset(
     val id: String,
@@ -228,19 +219,6 @@ class AutoCaptionViewModel : ViewModel() {
 
     private var activeJob: Job? = null
 
-    private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) return true
-        if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase()
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
-                return false
-            }
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
-        }
-        return false
-    }
-
     private suspend fun <T> runWithFallback(block: suspend (GenerativeModel) -> T): T {
         try {
             return withTimeout(PRIMARY_TIMEOUT_MS) { block(primaryModel) }
@@ -250,7 +228,7 @@ class AutoCaptionViewModel : ViewModel() {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) throw e
+            if (!FirebaseAiErrorHelper.isTransientAiFailure(e)) throw e
             Log.w(TAG, "Primary caption model hit transient failure; falling back", e)
         }
         return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallbackModel) }
@@ -386,7 +364,7 @@ class AutoCaptionViewModel : ViewModel() {
             } catch (e: Exception) {
                 Log.e(TAG, "Auto-caption transcription failed", e)
                 _uiState.value = AutoCaptionUiState.Error(
-                    e.localizedMessage ?: "Transkripsi suara gagal diproses."
+                    FirebaseAiErrorHelper.formatErrorMessage(e, "Transkripsi suara gagal diproses.")
                 )
             }
         }

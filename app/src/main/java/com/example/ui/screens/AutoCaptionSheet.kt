@@ -65,6 +65,7 @@ fun AutoCaptionSheetContent(
     project: VideoProjectEntity,
     totalTimelineMs: Long,
     captionViewModel: AutoCaptionViewModel,
+    fallbackVideoUri: String? = null,
     onApplyCaptions: (
         overlays: List<TextOverlayItem>,
         replaceExisting: Boolean,
@@ -85,13 +86,14 @@ fun AutoCaptionSheetContent(
     var replaceExisting by remember(project.id) { mutableStateOf(true) }
     var positionPreset by remember(project.id) { mutableStateOf("Bawah") } // Bawah, Tengah, Atas
 
-    val hasVideoUri = !project.videoUri.isNullOrBlank()
+    val resolvedVideoUri = project.videoUri?.takeIf { it.isNotBlank() } ?: fallbackVideoUri?.takeIf { it.isNotBlank() }
+    val hasVideoUri = !resolvedVideoUri.isNullOrBlank()
     val hasCustomAudioUri = !project.audioTrackUri.isNullOrBlank()
     var useCustomAudio by remember(project.id, hasVideoUri, hasCustomAudioUri) {
         mutableStateOf(!hasVideoUri && hasCustomAudioUri)
     }
 
-    val activeSourceUri = if (useCustomAudio && hasCustomAudioUri) project.audioTrackUri else project.videoUri
+    val activeSourceUri = if (useCustomAudio && hasCustomAudioUri) project.audioTrackUri else resolvedVideoUri
     val activeSourceLabel = if (useCustomAudio && hasCustomAudioUri) {
         project.audioTrackName
     } else {
